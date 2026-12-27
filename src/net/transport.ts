@@ -4,7 +4,8 @@ import type { ConnectionStatus, NetMessage, TransportKind } from '../types/game'
 interface DirectEnvelope {
   t: 'm';
   id: string;
-  sid: string; // Unique per-tab sender clientId (never drops peer even if both joined as guests!)
+  sid: string; // Unique per-tab sender clientId
+  rel?: 1;
   payload: NetMessage;
 }
 
@@ -12,12 +13,26 @@ interface ChunkEnvelope {
   t: 'c';
   id: string;
   sid: string;
+  rel?: 1;
   idx: number;
   total: number;
   d: string;
 }
 
-type WirePacket = DirectEnvelope | ChunkEnvelope;
+interface AckEnvelope {
+  t: 'a';
+  id: string;
+  sid: string;
+}
+
+type WirePacket = DirectEnvelope | ChunkEnvelope | AckEnvelope;
+
+interface PendingReliable {
+  id: string;
+  packets: string[];
+  attempts: number;
+  timer: number | null;
+}
 
 export interface TransportCallbacks {
   onStatus: (status: ConnectionStatus, kind: TransportKind, detail?: string) => void;
@@ -31,14 +46,12 @@ interface BrokerConfig {
 }
 
 const ROOM_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const CHUNK_SIZE = 10000;
+const CHUNK_SIZE = 4000;
+const CHUNK_PACE_MS = 80;
+const RELIABLE_RETRY_MS = 2400;
+const RELIABLE_MAX_ATTEMPTS = 25;
 
 const RELAY_BROKERS: BrokerConfig[] = [
-  {
-    name: 'shiftr-443',
-    url: 'wss://public.cloud.shiftr.io',
-    options: { username: 'public', password: 'public' },
-  },
   {
     name: 'hivemq',
     url: 'wss://broker.hivemq.com:8884/mqtt',
@@ -46,6 +59,11 @@ const RELAY_BROKERS: BrokerConfig[] = [
   {
     name: 'emqx',
     url: 'wss://broker.emqx.io:8084/mqtt',
+  },
+  {
+    name: 'shiftr-443',
+    url: 'wss://public.cloud.shiftr.io',
+    options: { username: 'public', password: 'public' },
   },
 ];
 
@@ -67,10 +85,10 @@ function makeMsgId(): string {
 
 /**
  * Symmetric multi-broker parallel WSS relay transport:
- * - Uses unique per-tab `clientId` (eliminates host/guest role-collision deadlocks)
- * - Connects simultaneously to Port-443 Shiftr + HiveMQ + EMQX
- * - Broadcasts continuous PRESENCE while in lobby so either player can join/reload/switch apps in any order
- * - Auto-chunks large drawing images (>10KB) and reassembles cleanly
+ * - Connects simultaneously to HiveMQ + EMQX + Port-443 Shiftr
+ * - Uses unique per-tab `clientId` for deadlock-free room pairing
+ * - `sendReliable()` paces 4KB chunks (80ms apart) and retries every 2.4s until peer ACK arrives
+ * - `send()` stays fire-and-forget for high-frequency PRESENCE / PING / live STROKE_* packets
  */
 export class RoomTransport {
   public readonly clientId: string;
@@ -93,8 +111,10 @@ export class RoomTransport {
   private seenIds = new Set<string>();
   private chunkBuffers = new Map<
     string,
-    { total: number; parts: (string | undefined)[]; createdAt: number }
+    { total: number; parts: (string | undefined)[]; createdAt: number; rel?: 1 }
   >();
+  private pendingReliable = new Map<string, PendingReliable>();
+  private paceTimers = new Set<number>();
 
   private boundVisibilityHandler: (() => void) | null = null;
   private boundOnlineHandler: (() => void) | null = null;
@@ -126,7 +146,7 @@ export class RoomTransport {
   }
 
   private getTopic(): string {
-    return `futaridraw/v3/${this.roomCode}`;
+    return `futaridraw/v4/${this.roomCode}`;
   }
 
   private setStatus(status: ConnectionStatus, kind: TransportKind, detail?: string) {
@@ -149,47 +169,157 @@ export class RoomTransport {
   private markSeen(id: string): boolean {
     if (this.seenIds.has(id)) return false;
     this.seenIds.add(id);
-    if (this.seenIds.size > 1200) {
+    if (this.seenIds.size > 1500) {
       const first = this.seenIds.values().next().value;
       if (first) this.seenIds.delete(first);
     }
     return true;
   }
 
+  private sendAck(id: string) {
+    if (this.destroyed || this.activeKind === 'local') return;
+    const topic = this.getTopic();
+    const env: AckEnvelope = { t: 'a', id, sid: this.clientId };
+    const raw = JSON.stringify(env);
+    for (const client of this.clients) {
+      if (!client.connected) continue;
+      try {
+        client.publish(topic, raw, { qos: 0 });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private clearPendingAck(id: string) {
+    const entry = this.pendingReliable.get(id);
+    if (!entry) return;
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.pendingReliable.delete(id);
+  }
+
+  private clearAllReliable() {
+    for (const entry of this.pendingReliable.values()) {
+      if (entry.timer !== null) {
+        window.clearTimeout(entry.timer);
+      }
+    }
+    this.pendingReliable.clear();
+    for (const t of this.paceTimers) {
+      window.clearTimeout(t);
+    }
+    this.paceTimers.clear();
+  }
+
+  private publishPacketsPaced(packets: string[], targetClients?: MqttClient[]) {
+    if (this.destroyed || this.activeKind === 'local') return;
+    const topic = this.getTopic();
+    const list = targetClients ?? this.clients;
+
+    packets.forEach((raw, idx) => {
+      const sendNow = () => {
+        if (this.destroyed) return;
+        for (const client of list) {
+          if (!client.connected) continue;
+          try {
+            client.publish(topic, raw, { qos: 0 });
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      if (idx === 0) {
+        sendNow();
+      } else {
+        const timer = window.setTimeout(() => {
+          this.paceTimers.delete(timer);
+          sendNow();
+        }, idx * CHUNK_PACE_MS);
+        this.paceTimers.add(timer);
+      }
+    });
+  }
+
+  private flushPendingReliable(targetClients?: MqttClient[]) {
+    if (this.destroyed || this.activeKind === 'local') return;
+    for (const entry of this.pendingReliable.values()) {
+      this.publishPacketsPaced(entry.packets, targetClients);
+    }
+  }
+
   private handleIncomingPacket(packet: WirePacket) {
     if (this.destroyed || !packet || !packet.id || !packet.sid) return;
-    if (packet.sid === this.clientId) return; // Ignore ONLY our own exact tab echo!
+    if (packet.sid === this.clientId) return; // Ignore ONLY our own exact tab echo
+
+    if (packet.t === 'a') {
+      this.clearPendingAck(packet.id);
+      return;
+    }
 
     if (packet.t === 'c') {
-      if (this.seenIds.has(packet.id)) return;
+      if (this.seenIds.has(packet.id)) {
+        if (packet.rel === 1 && (packet.idx === 0 || packet.idx === packet.total - 1)) {
+          this.sendAck(packet.id);
+        }
+        return;
+      }
+
       let buf = this.chunkBuffers.get(packet.id);
       if (!buf) {
-        buf = { total: packet.total, parts: new Array(packet.total), createdAt: Date.now() };
+        buf = {
+          total: packet.total,
+          parts: new Array<string | undefined>(packet.total).fill(undefined),
+          createdAt: Date.now(),
+          rel: packet.rel,
+        };
         this.chunkBuffers.set(packet.id, buf);
       }
       if (packet.idx >= 0 && packet.idx < buf.total) {
         buf.parts[packet.idx] = packet.d;
       }
-      if (this.chunkBuffers.size > 24) {
+      if (packet.rel === 1) {
+        buf.rel = 1;
+      }
+      if (this.chunkBuffers.size > 32) {
         const now = Date.now();
         for (const [k, v] of this.chunkBuffers.entries()) {
-          if (now - v.createdAt > 30000) this.chunkBuffers.delete(k);
+          if (now - v.createdAt > 45000) this.chunkBuffers.delete(k);
         }
       }
-      if (buf.parts.every((p) => typeof p === 'string')) {
+      let complete = buf.parts.length === buf.total;
+      if (complete) {
+        for (let i = 0; i < buf.total; i++) {
+          if (typeof buf.parts[i] !== 'string') {
+            complete = false;
+            break;
+          }
+        }
+      }
+      if (complete) {
         const fullJson = buf.parts.join('');
+        const isReliable = buf.rel === 1;
         this.chunkBuffers.delete(packet.id);
         try {
           const payload = JSON.parse(fullJson) as NetMessage;
+          if (isReliable) {
+            this.sendAck(packet.id);
+          }
           this.dispatchPayload(packet.id, packet.sid, payload);
         } catch {
-          // ignore malformed reassembled json
+          // Do not ACK corrupted assembly so sender retries cleanly
         }
       }
       return;
     }
 
     if (packet.t === 'm' && packet.payload) {
+      if (packet.rel === 1) {
+        this.sendAck(packet.id);
+      }
       this.dispatchPayload(packet.id, packet.sid, packet.payload);
     }
   }
@@ -251,7 +381,7 @@ export class RoomTransport {
     }
   }
 
-  /** Force reconnect all dead sockets (e.g., returning from LINE on iOS/Android) */
+  /** Force reconnect dead sockets and re-flush unACKed reliable messages */
   public recoverAfterResume() {
     if (this.destroyed || this.activeKind === 'local' || !this.roomCode) return;
 
@@ -265,9 +395,10 @@ export class RoomTransport {
           client.subscribe(topic, { qos: 0 });
         }
       }
+      this.flushPendingReliable();
     }
 
-    if (this.presenceMessage) {
+    if (this.inLobby && this.presenceMessage) {
       this.send(this.presenceMessage);
     }
   }
@@ -280,7 +411,6 @@ export class RoomTransport {
     this.setStatus('connected', 'local', '1台モード');
   }
 
-  /** Connect symmetrically to a room code (works identically whether creating or joining!) */
   public connectRoom(roomCode: string, presence: NetMessage) {
     this.disconnect();
     this.destroyed = false;
@@ -305,7 +435,6 @@ export class RoomTransport {
   private startPresenceAndKeepalive() {
     this.stopTimers();
 
-    // Broadcast PRESENCE every 1.8s until paired, and every 5s while in lobby to recover from any reload/blink
     let tick = 0;
     this.presenceTimer = window.setInterval(() => {
       if (this.destroyed || !this.inLobby || !this.presenceMessage) return;
@@ -348,7 +477,7 @@ export class RoomTransport {
       try {
         const client = mqtt.connect(broker.url, {
           ...broker.options,
-          clientId: `fd3_${this.clientId.slice(-8)}_${Math.random().toString(36).slice(2, 6)}`,
+          clientId: `fd4_${this.clientId.slice(-8)}_${Math.random().toString(36).slice(2, 6)}`,
           clean: true,
           keepalive: 25,
           connectTimeout: 6000,
@@ -369,10 +498,11 @@ export class RoomTransport {
             if (err || this.destroyed) return;
             this.updateWaitingStatus();
 
-            // Immediately announce presence on this broker!
-            if (this.presenceMessage) {
+            if (this.inLobby && this.presenceMessage) {
               this.publishToClient(client, this.presenceMessage);
             }
+            // Re-flush any unACKed reliable messages on this freshly connected broker
+            this.flushPendingReliable([client]);
           });
         });
 
@@ -408,12 +538,18 @@ export class RoomTransport {
     }
   }
 
-  private encodePackets(payload: NetMessage): string[] {
-    const id = makeMsgId();
+  private encodePackets(payload: NetMessage, id: string, reliable: boolean): string[] {
     const payloadStr = JSON.stringify(payload);
+    const rel = reliable ? (1 as const) : undefined;
 
     if (payloadStr.length <= CHUNK_SIZE) {
-      const env: DirectEnvelope = { t: 'm', id, sid: this.clientId, payload };
+      const env: DirectEnvelope = {
+        t: 'm',
+        id,
+        sid: this.clientId,
+        ...(rel ? { rel } : {}),
+        payload,
+      };
       return [JSON.stringify(env)];
     }
 
@@ -424,6 +560,7 @@ export class RoomTransport {
         t: 'c',
         id,
         sid: this.clientId,
+        ...(rel ? { rel } : {}),
         idx,
         total,
         d: payloadStr.slice(idx * CHUNK_SIZE, (idx + 1) * CHUNK_SIZE),
@@ -435,38 +572,51 @@ export class RoomTransport {
 
   private publishToClient(client: MqttClient, payload: NetMessage) {
     if (!client.connected) return;
-    const topic = this.getTopic();
-    const encoded = this.encodePackets(payload);
-    for (const raw of encoded) {
-      try {
-        client.publish(topic, raw, { qos: 0 });
-      } catch {
-        // ignore
-      }
-    }
+    const packets = this.encodePackets(payload, makeMsgId(), false);
+    this.publishPacketsPaced(packets, [client]);
   }
 
+  /** Fast fire-and-forget send for PRESENCE, PING, PONG, and live stroke streaming */
   public send(payload: NetMessage) {
     if (this.destroyed || this.activeKind === 'local') return;
-    const topic = this.getTopic();
-    const encoded = this.encodePackets(payload);
+    const packets = this.encodePackets(payload, makeMsgId(), false);
+    this.publishPacketsPaced(packets);
+  }
 
-    for (const client of this.clients) {
-      if (!client.connected) continue;
-      for (const raw of encoded) {
-        try {
-          client.publish(topic, raw, { qos: 0 });
-        } catch {
-          // ignore
-        }
+  /** Guaranteed delivery send with paced 4KB chunking and ACK/retry loop */
+  public sendReliable(payload: NetMessage) {
+    if (this.destroyed || this.activeKind === 'local') return;
+    const id = makeMsgId();
+    const packets = this.encodePackets(payload, id, true);
+
+    const entry: PendingReliable = {
+      id,
+      packets,
+      attempts: 0,
+      timer: null,
+    };
+    this.pendingReliable.set(id, entry);
+
+    const attemptSend = () => {
+      if (this.destroyed || !this.pendingReliable.has(id)) return;
+      entry.attempts++;
+      this.publishPacketsPaced(entry.packets);
+
+      if (entry.attempts < RELIABLE_MAX_ATTEMPTS) {
+        entry.timer = window.setTimeout(attemptSend, RELIABLE_RETRY_MS);
+      } else {
+        this.pendingReliable.delete(id);
       }
-    }
+    };
+
+    attemptSend();
   }
 
   public disconnect() {
     this.destroyed = true;
     this.paired = false;
     this.stopTimers();
+    this.clearAllReliable();
     this.detachLifecycleListeners();
     this.teardownClients();
     this.seenIds.clear();

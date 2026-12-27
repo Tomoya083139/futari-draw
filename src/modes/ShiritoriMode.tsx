@@ -16,8 +16,8 @@ interface ShiritoriModeProps {
   guest: PlayerInfo;
   settings: RoomSettings;
   firstWord: string;
-  incomingMessage: NetMessage | null;
-  send: (msg: NetMessage) => void;
+  subscribeMessage: (listener: (msg: NetMessage) => void) => () => void;
+  sendReliable: (msg: NetMessage) => void;
   onReturnLobby: () => void;
   onPlayAgain: () => void;
 }
@@ -29,8 +29,8 @@ export function ShiritoriMode({
   guest,
   settings,
   firstWord,
-  incomingMessage,
-  send,
+  subscribeMessage,
+  sendReliable,
   onReturnLobby,
   onPlayAgain,
 }: ShiritoriModeProps) {
@@ -45,11 +45,23 @@ export function ShiritoriMode({
   const [exporting, setExporting] = useState(false);
   const [hasDrawing, setHasDrawing] = useState(false);
 
+  const settingsRef = useRef(settings);
+  const finishedRef = useRef(finished);
+  settingsRef.current = settings;
+  finishedRef.current = finished;
+
   const turnIndex = entries.length;
   const activeDrawer: PlayerRole = turnIndex % 2 === 0 ? 'host' : 'guest';
   const activePlayer = activeDrawer === 'host' ? host : guest;
   const isMyTurn = isLocal ? !localHandoff : activeDrawer === myRole;
   const prevEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+
+  const triggerFinishCelebration = () => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    sfx.playReveal();
+    confetti({ particleCount: 65, spread: 68, origin: { y: 0.65 } });
+  };
 
   useEffect(() => {
     setTimedOutPrompt(false);
@@ -63,29 +75,27 @@ export function ShiritoriMode({
   }, [turnIndex, firstWord]);
 
   useEffect(() => {
-    if (!incomingMessage) return;
-    if (incomingMessage.type === 'SHIRITORI_SUBMIT') {
-      const incoming = incomingMessage.entry;
-      setEntries((prev) => {
-        if (prev.some((e) => e.turnIndex === incoming.turnIndex)) return prev;
-        const next = [...prev, incoming];
-        if (next.length >= settings.shiritoriTurns) {
-          setFinished(true);
-          triggerFinishCelebration();
-        }
-        return next;
-      });
-    } else if (incomingMessage.type === 'SHIRITORI_FINISH') {
-      setFinished(true);
-      triggerFinishCelebration();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [incomingMessage]);
+    const unsubscribe = subscribeMessage((msg) => {
+      if (msg.type === 'SHIRITORI_SUBMIT') {
+        const incoming = msg.entry;
+        setEntries((prev) => {
+          if (prev.some((e) => e.turnIndex === incoming.turnIndex)) return prev;
+          const next = [...prev, incoming].sort((a, b) => a.turnIndex - b.turnIndex);
+          if (next.length >= settingsRef.current.shiritoriTurns) {
+            setFinished(true);
+            triggerFinishCelebration();
+          }
+          return next;
+        });
+      } else if (msg.type === 'SHIRITORI_FINISH') {
+        setFinished(true);
+        triggerFinishCelebration();
+      }
+    });
 
-  const triggerFinishCelebration = () => {
-    sfx.playReveal();
-    confetti({ particleCount: 65, spread: 68, origin: { y: 0.65 } });
-  };
+    return unsubscribe;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subscribeMessage]);
 
   const handleSubmitTurn = () => {
     const trimmed = wordInput.trim();
@@ -93,7 +103,9 @@ export function ShiritoriMode({
       sfx.playWrong();
       return;
     }
-    const dataUrl = canvasRef.current?.exportDataUrl() ?? '';
+    const dataUrl = isLocal
+      ? canvasRef.current?.exportDataUrl() ?? ''
+      : canvasRef.current?.exportNetworkDataUrl(400, 14000) ?? '';
     const entry: ShiritoriEntry = {
       turnIndex,
       drawer: activeDrawer,
@@ -104,9 +116,11 @@ export function ShiritoriMode({
     };
 
     sfx.playSubmit();
-    const nextEntries = [...entries, entry];
+    const nextEntries = [...entries, entry].sort((a, b) => a.turnIndex - b.turnIndex);
     setEntries(nextEntries);
-    send({ type: 'SHIRITORI_SUBMIT', entry });
+    if (!isLocal) {
+      sendReliable({ type: 'SHIRITORI_SUBMIT', entry });
+    }
 
     if (nextEntries.length >= settings.shiritoriTurns) {
       setFinished(true);
@@ -118,7 +132,9 @@ export function ShiritoriMode({
 
   const handleEarlyFinish = () => {
     sfx.playClick();
-    send({ type: 'SHIRITORI_FINISH' });
+    if (!isLocal) {
+      sendReliable({ type: 'SHIRITORI_FINISH' });
+    }
     setFinished(true);
     triggerFinishCelebration();
   };
@@ -355,6 +371,16 @@ export function ShiritoriMode({
         readOnly={timedOutPrompt}
         onHasDrawingChange={setHasDrawing}
       />
+
+      {timedOutPrompt && (
+        <div className="game-banner" style={{ background: 'var(--pink-soft)', padding: '6px 12px', justifyContent: 'center' }}>
+          <strong className="hand-font" style={{ fontSize: '0.88rem', color: '#d63a5c' }}>
+            {turnIndex === 0
+              ? 'じかんぎれ！「つぎへ」を押してね'
+              : 'じかんぎれ！描いたものの名前を入れて「つぎへ」'}
+          </strong>
+        </div>
+      )}
 
       <div className="row-gap">
         <input

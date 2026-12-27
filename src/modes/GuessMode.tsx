@@ -8,7 +8,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
-  Trophy,
+  Sparkles,
 } from 'lucide-react';
 import { DrawingCanvas, type DrawingCanvasHandle } from '../components/DrawingCanvas';
 import { TimerBar } from '../components/TimerBar';
@@ -33,8 +33,9 @@ interface GuessModeProps {
   guest: PlayerInfo;
   settings: RoomSettings;
   seed: number;
-  incomingMessage: NetMessage | null;
+  subscribeMessage: (listener: (msg: NetMessage) => void) => () => void;
   send: (msg: NetMessage) => void;
+  sendReliable: (msg: NetMessage) => void;
   onReturnLobby: () => void;
   onPlayAgain: () => void;
 }
@@ -62,14 +63,15 @@ export function GuessMode({
   guest,
   settings,
   seed,
-  incomingMessage,
+  subscribeMessage,
   send,
+  sendReliable,
   onReturnLobby,
   onPlayAgain,
 }: GuessModeProps) {
   const canvasRef = useRef<DrawingCanvasHandle | null>(null);
   const usedPromptsRef = useRef<Set<string>>(new Set());
-  const remainingRef = useRef<number>(settings.timerSeconds);
+  const guesserTimeoutFallbackRef = useRef<number | null>(null);
 
   const [roundIndex, setRoundIndex] = useState(0);
   const [phase, setPhase] = useState<RoundPhase>('pick');
@@ -84,8 +86,6 @@ export function GuessMode({
   const [guessLogs, setGuessLogs] = useState<GuessLogItem[]>([]);
   const [localSnapshotUrl, setLocalSnapshotUrl] = useState<string>('');
 
-  const [hostScore, setHostScore] = useState(0);
-  const [guestScore, setGuestScore] = useState(0);
   const [records, setRecords] = useState<GuessRoundRecord[]>([]);
   const [lastRecord, setLastRecord] = useState<GuessRoundRecord | null>(null);
   const [exportModal, setExportModal] = useState<{ url: string; title: string } | null>(null);
@@ -97,144 +97,284 @@ export function GuessMode({
   const isDrawer = isLocal ? phase === 'pick' || phase === 'draw' : myRole === drawerRole;
   const scope = `guess-${roundIndex}`;
 
+  const solvedCount = useMemo(() => records.filter((r) => r.solved).length, [records]);
+
   const promptChoices = useMemo(
     () => pickThreePrompts(usedPromptsRef.current, seed + roundIndex * 31 + rerollCount * 17),
     [seed, roundIndex, rerollCount]
   );
 
-  useEffect(() => {
-    if (!incomingMessage) return;
+  // Refs for fresh state inside synchronous event bus listener
+  const roundIndexRef = useRef(roundIndex);
+  const phaseRef = useRef(phase);
+  const activePromptRef = useRef(activePrompt);
+  const activeReadingRef = useRef(activeReading);
+  const activeAliasesRef = useRef(activeAliases);
+  const localSnapshotUrlRef = useRef(localSnapshotUrl);
+  const drawerRoleRef = useRef(drawerRole);
+  const drawerInfoRef = useRef(drawerInfo);
+  const guesserInfoRef = useRef(guesserInfo);
+  const myRoleRef = useRef(myRole);
+  const endedRoundRef = useRef<number>(-1);
+  const settingsRef = useRef(settings);
 
-    if (incomingMessage.type === 'GUESS_PROMPT_CHOSEN') {
-      if (incomingMessage.roundIndex !== roundIndex) return;
-      setActivePrompt(incomingMessage.prompt);
-      setActiveReading(incomingMessage.prompt);
-      setActiveAliases(incomingMessage.aliases);
-      setHintText('');
-      setGuessLogs([]);
-      setPhase('draw');
-      canvasRef.current?.clear(false);
-      sfx.playTurnStart();
-    } else if (incomingMessage.type === 'STROKE_BEGIN' && incomingMessage.scope === scope) {
-      canvasRef.current?.applyRemoteBegin(incomingMessage.stroke);
-    } else if (incomingMessage.type === 'STROKE_APPEND' && incomingMessage.scope === scope) {
-      canvasRef.current?.applyRemoteAppend(incomingMessage.strokeId, incomingMessage.points);
-    } else if (incomingMessage.type === 'CANVAS_UNDO' && incomingMessage.scope === scope) {
-      canvasRef.current?.applyRemoteUndo(incomingMessage.strokeId);
-    } else if (incomingMessage.type === 'CANVAS_CLEAR' && incomingMessage.scope === scope) {
-      canvasRef.current?.applyRemoteClear();
-    } else if (incomingMessage.type === 'GUESS_HINT') {
-      setHintText(incomingMessage.hintText);
-      sfx.playSoftPop();
-    } else if (incomingMessage.type === 'GUESS_ATTEMPT') {
-      const item = incomingMessage.item;
-      setGuessLogs((prev) => [...prev, item]);
-      if (myRole === drawerRole && phase === 'draw') {
-        const matched = checkGuessMatch(item.text, activePrompt, activeReading, activeAliases);
-        if (matched) {
-          completeRoundSolved(item.senderName);
-        } else {
+  roundIndexRef.current = roundIndex;
+  phaseRef.current = phase;
+  activePromptRef.current = activePrompt;
+  activeReadingRef.current = activeReading;
+  activeAliasesRef.current = activeAliases;
+  localSnapshotUrlRef.current = localSnapshotUrl;
+  drawerRoleRef.current = drawerRole;
+  drawerInfoRef.current = drawerInfo;
+  guesserInfoRef.current = guesserInfo;
+  myRoleRef.current = myRole;
+  settingsRef.current = settings;
+
+  const clearGuesserTimeoutFallback = () => {
+    if (guesserTimeoutFallbackRef.current !== null) {
+      window.clearTimeout(guesserTimeoutFallbackRef.current);
+      guesserTimeoutFallbackRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearGuesserTimeoutFallback();
+    };
+  }, []);
+
+  const finalizeRound = (
+    targetRoundIndex: number,
+    solved: boolean,
+    promptText: string,
+    solverName?: string,
+    drawerOverride?: PlayerRole,
+    drawerNameOverride?: string
+  ) => {
+    if (endedRoundRef.current === targetRoundIndex) return;
+    endedRoundRef.current = targetRoundIndex;
+    clearGuesserTimeoutFallback();
+
+    const imageDataUrl =
+      isLocal && localSnapshotUrlRef.current
+        ? localSnapshotUrlRef.current
+        : canvasRef.current?.exportDataUrl() ?? '';
+
+    const finalDrawer = drawerOverride ?? drawerRoleRef.current;
+    const finalDrawerName = drawerNameOverride ?? drawerInfoRef.current.name;
+
+    const record: GuessRoundRecord = {
+      roundIndex: targetRoundIndex,
+      drawer: finalDrawer,
+      drawerName: finalDrawerName,
+      prompt: promptText || activePromptRef.current,
+      solved,
+      solverName: solved ? solverName : undefined,
+      imageDataUrl,
+    };
+
+    setLastRecord(record);
+    setRecords((prev) => {
+      if (prev.some((r) => r.roundIndex === targetRoundIndex)) return prev;
+      return [...prev, record];
+    });
+    setPhase('round_end');
+
+    if (solved) {
+      sfx.playCorrect();
+      confetti({ particleCount: 75, spread: 72, origin: { y: 0.65 } });
+    } else {
+      sfx.playTimeUp();
+    }
+  };
+
+  const advanceToRound = (nextIdx: number) => {
+    clearGuesserTimeoutFallback();
+    if (nextIdx >= settingsRef.current.guessRounds) {
+      setPhase('game_end');
+      sfx.playReveal();
+      confetti({ particleCount: 85, spread: 80, origin: { y: 0.6 } });
+      return;
+    }
+    setRoundIndex(nextIdx);
+    setActivePrompt('');
+    setActiveReading('');
+    setActiveAliases([]);
+    setHintText('');
+    setGuessLogs([]);
+    setLocalSnapshotUrl('');
+    setPhase('pick');
+    canvasRef.current?.clear(false);
+  };
+
+  useEffect(() => {
+    const unsubscribe = subscribeMessage((msg) => {
+      const currRound = roundIndexRef.current;
+      const currScope = `guess-${currRound}`;
+
+      if (msg.type === 'GUESS_PROMPT_CHOSEN') {
+        if (msg.roundIndex !== currRound) return;
+        clearGuesserTimeoutFallback();
+        setActivePrompt(msg.prompt);
+        setActiveReading(msg.reading || msg.prompt);
+        setActiveAliases(msg.aliases);
+        setHintText('');
+        setGuessLogs([]);
+        setPhase('draw');
+        canvasRef.current?.clear(false);
+        sfx.playTurnStart();
+        return;
+      }
+
+      if (msg.type === 'STROKE_BEGIN' && msg.scope === currScope) {
+        canvasRef.current?.applyRemoteBegin(msg.stroke);
+        return;
+      }
+      if (msg.type === 'STROKE_APPEND' && msg.scope === currScope) {
+        canvasRef.current?.applyRemoteAppend(msg.strokeId, msg.points);
+        return;
+      }
+      if (msg.type === 'CANVAS_UNDO' && msg.scope === currScope) {
+        canvasRef.current?.applyRemoteUndo(msg.strokeId);
+        return;
+      }
+      if (msg.type === 'CANVAS_CLEAR' && msg.scope === currScope) {
+        canvasRef.current?.applyRemoteClear();
+        return;
+      }
+
+      if (msg.type === 'GUESS_HINT') {
+        setHintText(msg.hintText);
+        sfx.playSoftPop();
+        return;
+      }
+
+      if (msg.type === 'GUESS_ATTEMPT') {
+        const item = msg.item;
+        const isMatch =
+          myRoleRef.current === drawerRoleRef.current &&
+          phaseRef.current === 'draw' &&
+          checkGuessMatch(
+            item.text,
+            activePromptRef.current,
+            activeReadingRef.current,
+            activeAliasesRef.current
+          );
+
+        setGuessLogs((prev) => {
+          if (prev.some((g) => g.id === item.id)) return prev;
+          return [...prev, isMatch ? { ...item, correct: true } : item];
+        });
+
+        if (isMatch) {
+          const promptText = activePromptRef.current;
+          const dRole = drawerRoleRef.current;
+          const dName = drawerInfoRef.current.name;
+          finalizeRound(currRound, true, promptText, item.senderName, dRole, dName);
+          sendReliable({
+            type: 'GUESS_SOLVED',
+            roundIndex: currRound,
+            prompt: promptText,
+            drawer: dRole,
+            drawerName: dName,
+            solverName: item.senderName,
+          });
+        } else if (myRoleRef.current === drawerRoleRef.current && phaseRef.current === 'draw') {
           sfx.playWrong();
         }
+        return;
       }
-    } else if (incomingMessage.type === 'GUESS_SOLVED') {
-      setHostScore(incomingMessage.hostScore);
-      setGuestScore(incomingMessage.guestScore);
-      setLastRecord(incomingMessage.record);
-      setRecords((prev) => [...prev, incomingMessage.record]);
-      setPhase('round_end');
-      sfx.playCorrect();
-      confetti({ particleCount: 70, spread: 70, origin: { y: 0.65 } });
-    } else if (incomingMessage.type === 'GUESS_TIMEOUT') {
-      setLastRecord(incomingMessage.record);
-      setRecords((prev) => [...prev, incomingMessage.record]);
-      setPhase('round_end');
-      sfx.playTimeUp();
-    } else if (incomingMessage.type === 'GUESS_NEXT_ROUND') {
-      advanceToRound(incomingMessage.nextRoundIndex);
-    }
+
+      if (msg.type === 'GUESS_SOLVED') {
+        finalizeRound(
+          msg.roundIndex,
+          true,
+          msg.prompt,
+          msg.solverName,
+          msg.drawer,
+          msg.drawerName
+        );
+        return;
+      }
+
+      if (msg.type === 'GUESS_TIMEOUT') {
+        finalizeRound(
+          msg.roundIndex,
+          false,
+          msg.prompt,
+          undefined,
+          msg.drawer,
+          msg.drawerName
+        );
+        return;
+      }
+
+      if (msg.type === 'GUESS_NEXT_ROUND') {
+        advanceToRound(msg.nextRoundIndex);
+      }
+    });
+
+    return unsubscribe;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [incomingMessage]);
+  }, [subscribeMessage, sendReliable]);
 
   const choosePrompt = (word: string, reading: string, aliases: string[]) => {
     const clean = word.trim();
     if (!clean) return;
     sfx.playTurnStart();
     usedPromptsRef.current.add(clean);
+    const cleanReading = reading || clean;
     setActivePrompt(clean);
-    setActiveReading(reading || clean);
+    setActiveReading(cleanReading);
     setActiveAliases(aliases);
     setHintText('');
     setGuessLogs([]);
     setCustomWord('');
     setPhase('draw');
     canvasRef.current?.clear(false);
-    send({
+    sendReliable({
       type: 'GUESS_PROMPT_CHOSEN',
       prompt: clean,
-      aliases: [reading, ...aliases].filter(Boolean),
+      reading: cleanReading,
+      aliases,
       roundIndex,
     });
   };
 
-  const completeRoundSolved = (solverName: string) => {
-    const bonus = settings.timerSeconds > 0 ? remainingRef.current : 30;
-    const points = 100 + bonus;
-    const nextHostScore = hostScore + (guesserRole === 'host' ? points : Math.round(points * 0.5));
-    const nextGuestScore = guestScore + (guesserRole === 'guest' ? points : Math.round(points * 0.5));
-
-    const imageDataUrl =
-      isLocal && localSnapshotUrl
-        ? localSnapshotUrl
-        : canvasRef.current?.exportDataUrl() ?? '';
-
-    const record: GuessRoundRecord = {
-      roundIndex,
-      drawer: drawerRole,
-      drawerName: drawerInfo.name,
-      prompt: activePrompt,
-      solved: true,
-      solverName,
-      pointsAwarded: points,
-      imageDataUrl,
-    };
-
-    setHostScore(nextHostScore);
-    setGuestScore(nextGuestScore);
-    setLastRecord(record);
-    setRecords((prev) => [...prev, record]);
-    setPhase('round_end');
-    sfx.playCorrect();
-    confetti({ particleCount: 70, spread: 70, origin: { y: 0.65 } });
-
-    send({
-      type: 'GUESS_SOLVED',
-      record,
-      hostScore: nextHostScore,
-      guestScore: nextGuestScore,
-    });
+  const handleManualSolve = () => {
+    const currRound = roundIndexRef.current;
+    const promptText = activePromptRef.current;
+    const dRole = drawerRoleRef.current;
+    const dName = drawerInfoRef.current.name;
+    const sName = guesserInfoRef.current.name;
+    finalizeRound(currRound, true, promptText, sName, dRole, dName);
+    if (!isLocal) {
+      sendReliable({
+        type: 'GUESS_SOLVED',
+        roundIndex: currRound,
+        prompt: promptText,
+        drawer: dRole,
+        drawerName: dName,
+        solverName: sName,
+      });
+    }
   };
 
-  const completeRoundTimeout = () => {
-    const imageDataUrl =
-      isLocal && localSnapshotUrl
-        ? localSnapshotUrl
-        : canvasRef.current?.exportDataUrl() ?? '';
-
-    const record: GuessRoundRecord = {
-      roundIndex,
-      drawer: drawerRole,
-      drawerName: drawerInfo.name,
-      prompt: activePrompt,
-      solved: false,
-      pointsAwarded: 0,
-      imageDataUrl,
-    };
-
-    setLastRecord(record);
-    setRecords((prev) => [...prev, record]);
-    setPhase('round_end');
-    send({ type: 'GUESS_TIMEOUT', record });
+  const handleTimeout = () => {
+    const currRound = roundIndexRef.current;
+    const promptText = activePromptRef.current;
+    const dRole = drawerRoleRef.current;
+    const dName = drawerInfoRef.current.name;
+    finalizeRound(currRound, false, promptText, undefined, dRole, dName);
+    if (!isLocal) {
+      sendReliable({
+        type: 'GUESS_TIMEOUT',
+        roundIndex: currRound,
+        prompt: promptText,
+        drawer: dRole,
+        drawerName: dName,
+      });
+    }
   };
 
   const handleSendGuess = (e: React.FormEvent) => {
@@ -242,31 +382,48 @@ export function GuessMode({
     const text = guessInput.trim();
     if (!text) return;
 
+    const currRound = roundIndexRef.current;
+    const promptText = activePromptRef.current;
+    const matched = checkGuessMatch(
+      text,
+      promptText,
+      activeReadingRef.current,
+      activeAliasesRef.current
+    );
+
     const item: GuessLogItem = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       sender: guesserRole,
       senderName: guesserInfo.name,
       text,
-      correct: false,
+      correct: matched,
       timestamp: Date.now(),
     };
 
     setGuessInput('');
+    setGuessLogs((prev) => [...prev, item]);
 
-    if (isLocal) {
-      const matched = checkGuessMatch(text, activePrompt, activeReading, activeAliases);
-      setGuessLogs((prev) => [...prev, { ...item, correct: matched }]);
-      if (matched) {
-        completeRoundSolved(guesserInfo.name);
-      } else {
-        sfx.playWrong();
+    if (matched) {
+      const dRole = drawerRoleRef.current;
+      const dName = drawerInfoRef.current.name;
+      finalizeRound(currRound, true, promptText, guesserInfo.name, dRole, dName);
+      if (!isLocal) {
+        sendReliable({
+          type: 'GUESS_SOLVED',
+          roundIndex: currRound,
+          prompt: promptText,
+          drawer: dRole,
+          drawerName: dName,
+          solverName: guesserInfo.name,
+        });
       }
       return;
     }
 
-    setGuessLogs((prev) => [...prev, item]);
-    sfx.playSoftPop();
-    send({ type: 'GUESS_ATTEMPT', item });
+    sfx.playWrong();
+    if (!isLocal) {
+      sendReliable({ type: 'GUESS_ATTEMPT', item });
+    }
   };
 
   const sendHint = (mode: 'length' | 'first') => {
@@ -278,29 +435,17 @@ export function GuessMode({
         : `${Array.from(base)[0]}${'◯'.repeat(Math.max(0, len - 1))}`;
     setHintText(text);
     sfx.playClick();
-    send({ type: 'GUESS_HINT', hintText: text });
-  };
-
-  const advanceToRound = (nextIdx: number) => {
-    if (nextIdx >= settings.guessRounds) {
-      setPhase('game_end');
-      sfx.playReveal();
-      confetti({ particleCount: 85, spread: 80, origin: { y: 0.6 } });
-      return;
+    if (!isLocal) {
+      sendReliable({ type: 'GUESS_HINT', hintText: text });
     }
-    setRoundIndex(nextIdx);
-    setActivePrompt('');
-    setHintText('');
-    setGuessLogs([]);
-    setLocalSnapshotUrl('');
-    setPhase('pick');
-    canvasRef.current?.clear(false);
   };
 
   const handleNextClick = () => {
     sfx.playClick();
     const nextIdx = roundIndex + 1;
-    send({ type: 'GUESS_NEXT_ROUND', nextRoundIndex: nextIdx });
+    if (!isLocal) {
+      sendReliable({ type: 'GUESS_NEXT_ROUND', nextRoundIndex: nextIdx });
+    }
     advanceToRound(nextIdx);
   };
 
@@ -309,65 +454,39 @@ export function GuessMode({
     const png = await createArtworkCardPng({
       imageDataUrl: record.imageDataUrl,
       title: `お題：${record.prompt}`,
-      subtitle: `${record.drawerName}${record.solved ? ` ／ 正解：${record.solverName}` : ''}`,
+      subtitle: `${record.drawerName}${record.solved && record.solverName ? ` → ${record.solverName} せいかい` : ''}`,
       badge: 'お題当て',
       accentColor: '#FFA566',
     });
     setExportModal({ url: png, title: `「${record.prompt}」` });
   };
 
-  const scoreHeader = (
+  const headerBanner = (
     <div className="game-banner" style={{ padding: '7px 11px', gap: 6 }}>
       <span className="badge-pill peach">
         お題当て {Math.min(roundIndex + 1, settings.guessRounds)}/{settings.guessRounds}
       </span>
-      <div
-        className="row-gap"
-        style={{ fontSize: '0.78rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }}
+      <span
+        style={{ fontSize: '0.82rem', fontWeight: 700, whiteSpace: 'nowrap', color: 'var(--ink-muted)' }}
       >
-        <span>{host.name.slice(0, 6)}:{hostScore}pt</span>
-        <span style={{ color: 'var(--ink-soft)' }}>|</span>
-        <span>{guest.name.slice(0, 6)}:{guestScore}pt</span>
-      </div>
+        {phase === 'game_end'
+          ? `せいかい ${solvedCount}/${records.length}`
+          : `描く：${drawerInfo.name}`}
+      </span>
     </div>
   );
 
   // --- GAME END ---
   if (phase === 'game_end') {
-    const winnerText =
-      hostScore === guestScore
-        ? 'ひきわけ！'
-        : hostScore > guestScore
-          ? `${host.name} のかち！`
-          : `${guest.name} のかち！`;
-
     return (
       <div className="stack-md">
         <div className="paper-card cream text-center stack-sm">
           <span className="badge-pill" style={{ alignSelf: 'center' }}>
-            <Trophy size={14} /> けっか
+            <Sparkles size={14} /> おつかれさま！
           </span>
-          <h2 style={{ margin: 0, fontSize: '1.6rem' }}>{winnerText}</h2>
-          <div className="players-grid">
-            <div className="player-slot">
-              <div className="player-avatar" style={{ background: host.avatarColor }}>
-                {host.name.slice(0, 1)}
-              </div>
-              <div className="player-meta">
-                <div className="player-name-text">{host.name}</div>
-                <div style={{ color: 'var(--pink)' }}>{hostScore}pt</div>
-              </div>
-            </div>
-            <div className="player-slot">
-              <div className="player-avatar" style={{ background: guest.avatarColor }}>
-                {guest.name.slice(0, 1)}
-              </div>
-              <div className="player-meta">
-                <div className="player-name-text">{guest.name}</div>
-                <div style={{ color: 'var(--sky)' }}>{guestScore}pt</div>
-              </div>
-            </div>
-          </div>
+          <h2 style={{ margin: 0, fontSize: '1.6rem' }}>
+            {solvedCount} / {records.length} 問 せいかい！
+          </h2>
         </div>
 
         <div className="shiritori-grid">
@@ -435,7 +554,7 @@ export function GuessMode({
     if (!isDrawer) {
       return (
         <div className="stack-md">
-          {scoreHeader}
+          {headerBanner}
           <div className="paper-card cream text-center stack-sm" style={{ padding: '32px 16px' }}>
             <div style={{ fontSize: '2.4rem' }}>🤔</div>
             <h2 style={{ margin: 0, fontSize: '1.35rem' }}>
@@ -448,7 +567,7 @@ export function GuessMode({
 
     return (
       <div className="stack-md">
-        {scoreHeader}
+        {headerBanner}
         <div className="paper-card stack-md">
           <div className="row-between">
             <strong className="hand-font" style={{ fontSize: '1.15rem' }}>
@@ -514,7 +633,7 @@ export function GuessMode({
   if (isLocal && phase === 'local_handoff') {
     return (
       <div className="stack-md">
-        {scoreHeader}
+        {headerBanner}
         <div className="paper-card handoff-card">
           <span className="badge-pill peach">描けたよ！</span>
           <h2 style={{ margin: 0, fontSize: '1.5rem' }}>
@@ -539,15 +658,15 @@ export function GuessMode({
   if (phase === 'round_end' && lastRecord) {
     return (
       <div className="stack-md">
-        {scoreHeader}
+        {headerBanner}
         <div className="paper-card cream text-center stack-sm">
           <span className={`badge-pill ${lastRecord.solved ? 'mint' : 'pink'}`} style={{ alignSelf: 'center' }}>
             {lastRecord.solved ? 'せいかい！' : 'じかんぎれ'}
           </span>
           <h2 style={{ margin: 0, fontSize: '1.6rem' }}>「{lastRecord.prompt}」</h2>
-          {lastRecord.solved && (
-            <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--mint-dark)' }}>
-              {lastRecord.solverName} +{lastRecord.pointsAwarded}pt ／ {lastRecord.drawerName} +{Math.round(lastRecord.pointsAwarded * 0.5)}pt
+          {lastRecord.solved && lastRecord.solverName && (
+            <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--mint-dark)', fontWeight: 700 }}>
+              {lastRecord.drawerName} → {lastRecord.solverName}
             </p>
           )}
         </div>
@@ -589,7 +708,7 @@ export function GuessMode({
   if (isLocal && phase === 'local_guess') {
     return (
       <div className="stack-sm">
-        {scoreHeader}
+        {headerBanner}
         <div className="game-banner highlight">
           <strong className="hand-font" style={{ fontSize: '1.02rem' }}>
             {guesserInfo.name} のこたえ {hintText ? `・${hintText}` : ''}
@@ -634,7 +753,7 @@ export function GuessMode({
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          onClick={completeRoundTimeout}
+          onClick={handleTimeout}
         >
           こたえを見る
         </button>
@@ -645,21 +764,27 @@ export function GuessMode({
   // --- LIVE DRAW & GUESS ---
   return (
     <div className="stack-sm">
-      {scoreHeader}
+      {headerBanner}
 
       <TimerBar
         totalSeconds={settings.timerSeconds}
         running={phase === 'draw'}
         resetKey={`guess-${roundIndex}`}
-        onRemainingChange={(r) => {
-          remainingRef.current = r;
-        }}
         onExpire={() => {
           if (isLocal) {
             setLocalSnapshotUrl(canvasRef.current?.exportDataUrl() ?? '');
             setPhase('local_handoff');
           } else if (myRole === drawerRole) {
-            completeRoundTimeout();
+            handleTimeout();
+          } else {
+            // Guesser safety fallback so the screen never hangs at 0s
+            const expiredRound = roundIndexRef.current;
+            clearGuesserTimeoutFallback();
+            guesserTimeoutFallbackRef.current = window.setTimeout(() => {
+              if (phaseRef.current === 'draw' && roundIndexRef.current === expiredRound) {
+                finalizeRound(expiredRound, false, activePromptRef.current);
+              }
+            }, 1500);
           }
         }}
       />
@@ -688,7 +813,7 @@ export function GuessMode({
               <button
                 type="button"
                 className="btn btn-mint btn-sm"
-                onClick={() => completeRoundSolved(guesserInfo.name)}
+                onClick={handleManualSolve}
               >
                 <Check size={14} /> 正解
               </button>

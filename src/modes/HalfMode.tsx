@@ -22,7 +22,6 @@ import type {
   PlayerRole,
   RoomSettings,
   SplitOrientation,
-  Stroke,
 } from '../types/game';
 
 interface HalfModeProps {
@@ -33,8 +32,8 @@ interface HalfModeProps {
   settings: RoomSettings;
   initialTheme: string;
   initialHostSide: 'first' | 'second';
-  incomingMessage: NetMessage | null;
-  send: (msg: NetMessage) => void;
+  subscribeMessage: (listener: (msg: NetMessage) => void) => () => void;
+  sendReliable: (msg: NetMessage) => void;
   onReturnLobby: () => void;
 }
 
@@ -46,12 +45,11 @@ export function HalfMode({
   settings,
   initialTheme,
   initialHostSide,
-  incomingMessage,
-  send,
+  subscribeMessage,
+  sendReliable,
   onReturnLobby,
 }: HalfModeProps) {
   const myCanvasRef = useRef<DrawingCanvasHandle | null>(null);
-  const partnerCanvasRef = useRef<DrawingCanvasHandle | null>(null);
 
   const [roundNum, setRoundNum] = useState(1);
   const [theme, setTheme] = useState(initialTheme);
@@ -64,7 +62,6 @@ export function HalfMode({
   const [hasDrawing, setHasDrawing] = useState<boolean>(false);
 
   const [localStep, setLocalStep] = useState<'first' | 'handoff' | 'second'>('first');
-  const [localFirstStrokes, setLocalFirstStrokes] = useState<Stroke[]>([]);
 
   const [mySubmitted, setMySubmitted] = useState(false);
   const [firstHalfUrl, setFirstHalfUrl] = useState<string>('');
@@ -91,19 +88,20 @@ export function HalfMode({
   const isVertical = orientation === 'vertical';
   const canvasW = isVertical ? 300 : 600;
   const canvasH = isVertical ? 600 : 300;
-  const scope = `half-${roundNum}`;
+
+  const roundNumRef = useRef(roundNum);
+  const mySubmittedRef = useRef(mySubmitted);
+  const mySubmittedUrlRef = useRef('');
+  const mySideRef = useRef(mySide);
+  const myRoleRef = useRef(myRole);
+
+  roundNumRef.current = roundNum;
+  mySubmittedRef.current = mySubmitted;
+  mySideRef.current = mySide;
+  myRoleRef.current = myRole;
 
   const sideLabel = (side: 'first' | 'second') =>
     isVertical ? (side === 'first' ? 'ひだり' : 'みぎ') : side === 'first' ? 'うえ' : 'した';
-
-  useEffect(() => {
-    if (isLocal && localStep === 'second' && localFirstStrokes.length > 0) {
-      const timer = window.setTimeout(() => {
-        partnerCanvasRef.current?.loadStrokes(localFirstStrokes);
-      }, 40);
-      return () => window.clearTimeout(timer);
-    }
-  }, [isLocal, localStep, localFirstStrokes]);
 
   useEffect(() => {
     if (!firstHalfUrl || !secondHalfUrl || combinedUrl) return;
@@ -119,39 +117,13 @@ export function HalfMode({
     };
   }, [firstHalfUrl, secondHalfUrl, orientation, combinedUrl]);
 
-  useEffect(() => {
-    if (!incomingMessage) return;
-
-    if (incomingMessage.type === 'STROKE_BEGIN' && incomingMessage.scope === scope) {
-      partnerCanvasRef.current?.applyRemoteBegin(incomingMessage.stroke);
-    } else if (incomingMessage.type === 'STROKE_APPEND' && incomingMessage.scope === scope) {
-      partnerCanvasRef.current?.applyRemoteAppend(incomingMessage.strokeId, incomingMessage.points);
-    } else if (incomingMessage.type === 'CANVAS_UNDO' && incomingMessage.scope === scope) {
-      partnerCanvasRef.current?.applyRemoteUndo(incomingMessage.strokeId);
-    } else if (incomingMessage.type === 'CANVAS_CLEAR' && incomingMessage.scope === scope) {
-      partnerCanvasRef.current?.applyRemoteClear();
-    } else if (incomingMessage.type === 'HALF_SUBMIT') {
-      if (incomingMessage.side === 'first') {
-        setFirstHalfUrl(incomingMessage.imageDataUrl);
-      } else {
-        setSecondHalfUrl(incomingMessage.imageDataUrl);
-      }
-    } else if (incomingMessage.type === 'HALF_THEME_SET') {
-      setTheme(incomingMessage.theme);
-      setOrientation(incomingMessage.orientation);
-      setHostSide(incomingMessage.hostSide);
-      sfx.playSoftPop();
-    } else if (incomingMessage.type === 'HALF_REMATCH') {
-      resetForRematch(incomingMessage.theme, incomingMessage.orientation, incomingMessage.hostSide);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [incomingMessage]);
-
   const resetForRematch = (
     nextTheme: string,
     nextOrientation: SplitOrientation,
     nextHostSide: 'first' | 'second'
   ) => {
+    mySubmittedRef.current = false;
+    mySubmittedUrlRef.current = '';
     setRoundNum((n) => n + 1);
     setTheme(nextTheme);
     setOrientation(nextOrientation);
@@ -162,22 +134,55 @@ export function HalfMode({
     setSecondHalfUrl('');
     setCombinedUrl('');
     setLocalStep('first');
-    setLocalFirstStrokes([]);
     myCanvasRef.current?.clear(false);
-    partnerCanvasRef.current?.clear(false);
     sfx.playTurnStart();
   };
 
+  useEffect(() => {
+    const unsubscribe = subscribeMessage((msg) => {
+      if (msg.type === 'HALF_SUBMIT') {
+        if (msg.roundNum !== roundNumRef.current) return;
+        if (msg.side === 'first') {
+          setFirstHalfUrl(msg.imageDataUrl);
+        } else {
+          setSecondHalfUrl(msg.imageDataUrl);
+        }
+        // Extra safety: if we already submitted, re-send our compact half reliably
+        if (mySubmittedRef.current && mySubmittedUrlRef.current) {
+          sendReliable({
+            type: 'HALF_SUBMIT',
+            roundNum: roundNumRef.current,
+            role: myRoleRef.current,
+            side: mySideRef.current,
+            imageDataUrl: mySubmittedUrlRef.current,
+          });
+        }
+      } else if (msg.type === 'HALF_THEME_SET') {
+        setTheme(msg.theme);
+        setOrientation(msg.orientation);
+        setHostSide(msg.hostSide);
+        sfx.playSoftPop();
+      } else if (msg.type === 'HALF_REMATCH') {
+        resetForRematch(msg.theme, msg.orientation, msg.hostSide);
+      }
+    });
+
+    return unsubscribe;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subscribeMessage, sendReliable]);
+
   const handleSubmitHalf = () => {
-    if (mySubmitted && !isLocal) return;
-    const url = myCanvasRef.current?.exportDataUrl() ?? '';
-    const strokes = myCanvasRef.current?.getStrokes() ?? [];
+    if (mySubmittedRef.current && !isLocal) return;
+
+    const url = isLocal
+      ? myCanvasRef.current?.exportDataUrl() ?? ''
+      : myCanvasRef.current?.exportNetworkDataUrl(440, 14000) ?? '';
+
     sfx.playSubmit();
 
     if (isLocal) {
       if (localStep === 'first') {
         setFirstHalfUrl(url);
-        setLocalFirstStrokes(strokes);
         myCanvasRef.current?.clear(false);
         setHasDrawing(false);
         setLocalStep('handoff');
@@ -187,16 +192,19 @@ export function HalfMode({
       return;
     }
 
+    mySubmittedRef.current = true;
+    mySubmittedUrlRef.current = url;
     setMySubmitted(true);
-    if (mySide === 'first') setFirstHalfUrl(url);
+
+    if (mySideRef.current === 'first') setFirstHalfUrl(url);
     else setSecondHalfUrl(url);
 
-    send({
+    sendReliable({
       type: 'HALF_SUBMIT',
-      role: myRole,
-      side: mySide,
+      roundNum: roundNumRef.current,
+      role: myRoleRef.current,
+      side: mySideRef.current,
       imageDataUrl: url,
-      strokes,
     });
   };
 
@@ -204,24 +212,28 @@ export function HalfMode({
     const pick = HALF_THEMES[Math.floor(Math.random() * HALF_THEMES.length)];
     const nextSide = swapSides ? (hostSide === 'first' ? 'second' : 'first') : hostSide;
     resetForRematch(pick.theme, orientation, nextSide);
-    send({
-      type: 'HALF_REMATCH',
-      theme: pick.theme,
-      orientation,
-      hostSide: nextSide,
-    });
+    if (!isLocal) {
+      sendReliable({
+        type: 'HALF_REMATCH',
+        theme: pick.theme,
+        orientation,
+        hostSide: nextSide,
+      });
+    }
   };
 
   const handleShuffleTheme = () => {
     const pick = HALF_THEMES[Math.floor(Math.random() * HALF_THEMES.length)];
     setTheme(pick.theme);
     sfx.playSoftPop();
-    send({
-      type: 'HALF_THEME_SET',
-      theme: pick.theme,
-      orientation,
-      hostSide,
-    });
+    if (!isLocal) {
+      sendReliable({
+        type: 'HALF_THEME_SET',
+        theme: pick.theme,
+        orientation,
+        hostSide,
+      });
+    }
   };
 
   const handleExportPng = async () => {
@@ -329,14 +341,6 @@ export function HalfMode({
     );
   }
 
-  const curtainEdgeClass = isVertical
-    ? mySide === 'first'
-      ? 'edge-left'
-      : 'edge-right'
-    : mySide === 'first'
-      ? 'edge-top'
-      : 'edge-bottom';
-
   const partnerDone = mySide === 'first' ? Boolean(secondHalfUrl) : Boolean(firstHalfUrl);
 
   const myPane = (
@@ -351,37 +355,14 @@ export function HalfMode({
         externalBrushSize={brushSize}
         externalIsEraser={isEraser}
         onHasDrawingChange={setHasDrawing}
-        onStrokeBegin={(stroke) => {
-          if (!isLocal) send({ type: 'STROKE_BEGIN', stroke, scope });
-        }}
-        onStrokeAppend={(strokeId, points) => {
-          if (!isLocal) send({ type: 'STROKE_APPEND', strokeId, points, scope });
-        }}
-        onStrokeEnd={(strokeId) => {
-          if (!isLocal) send({ type: 'STROKE_END', strokeId, scope });
-        }}
-        onUndo={(strokeId) => {
-          if (!isLocal) send({ type: 'CANVAS_UNDO', strokeId, scope });
-        }}
-        onClear={() => {
-          if (!isLocal) send({ type: 'CANVAS_CLEAR', scope });
-        }}
       />
     </div>
   );
 
+  // Opponent half is 100% completely hidden until both submit
   const secretPane = (
     <div className="half-pane secret-pane">
-      <div className="seam-peek-canvas">
-        <DrawingCanvas
-          ref={partnerCanvasRef}
-          width={canvasW}
-          height={canvasH}
-          readOnly
-          hideToolbar
-        />
-      </div>
-      <div className={`secret-curtain-mask ${curtainEdgeClass}`}>
+      <div className="secret-curtain-mask">
         <div className="curtain-label">
           {partnerDone ? (
             <>
@@ -422,12 +403,14 @@ export function HalfMode({
         )}
       </div>
 
-      <TimerBar
-        totalSeconds={settings.timerSeconds}
-        running={!mySubmitted}
-        resetKey={`half-${roundNum}-${localStep}`}
-        onExpire={handleSubmitHalf}
-      />
+      {!mySubmitted && (
+        <TimerBar
+          totalSeconds={settings.timerSeconds}
+          running={!mySubmitted}
+          resetKey={`half-${roundNum}-${localStep}`}
+          onExpire={handleSubmitHalf}
+        />
+      )}
 
       <div className={`half-board ${orientation}`}>
         {mySide === 'first' ? (

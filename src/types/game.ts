@@ -26,8 +26,8 @@ export interface PlayerInfo {
 export interface RoomSettings {
   mode: GameMode;
   timerSeconds: TimerOption;
-  shiritoriTurns: number; // e.g., 6, 8, 10
-  guessRounds: number; // e.g., 4, 6
+  shiritoriTurns: number; // e.g., 4, 6, 8, 10
+  guessRounds: number; // e.g., 2, 4, 6
   halfOrientation: SplitOrientation;
 }
 
@@ -36,7 +36,7 @@ export interface ShiritoriEntry {
   drawer: PlayerRole;
   drawerName: string;
   word: string; // Secret hiragana word written by drawer (revealed at end)
-  imageDataUrl: string; // PNG data URL of the drawing
+  imageDataUrl: string; // Compact image data URL of the drawing
   timedOut?: boolean;
 }
 
@@ -56,7 +56,6 @@ export interface GuessRoundRecord {
   prompt: string;
   solved: boolean;
   solverName?: string;
-  pointsAwarded: number;
   imageDataUrl: string;
 }
 
@@ -81,7 +80,7 @@ export type NetMessage =
   | { type: 'SETTINGS_UPDATE'; settings: RoomSettings }
   | { type: 'START_GAME'; settings: RoomSettings; seed: number; firstWord?: string; halfTheme?: string; hostSide?: 'first' | 'second' }
   | { type: 'RETURN_LOBBY' }
-  // Drawing streaming (used in Guess live view & Half seam preview)
+  // Drawing streaming (used in Guess live view)
   | { type: 'STROKE_BEGIN'; stroke: Stroke; scope: string }
   | { type: 'STROKE_APPEND'; strokeId: string; points: Point[]; scope: string }
   | { type: 'STROKE_END'; strokeId: string; scope: string }
@@ -91,15 +90,15 @@ export type NetMessage =
   | { type: 'SHIRITORI_SUBMIT'; entry: ShiritoriEntry }
   | { type: 'SHIRITORI_FINISH' }
   // Guess
-  | { type: 'GUESS_PROMPT_CHOSEN'; prompt: string; aliases: string[]; roundIndex: number }
+  | { type: 'GUESS_PROMPT_CHOSEN'; prompt: string; reading: string; aliases: string[]; roundIndex: number }
   | { type: 'GUESS_HINT'; hintText: string }
   | { type: 'GUESS_ATTEMPT'; item: GuessLogItem }
-  | { type: 'GUESS_SOLVED'; record: GuessRoundRecord; hostScore: number; guestScore: number }
-  | { type: 'GUESS_TIMEOUT'; record: GuessRoundRecord }
+  | { type: 'GUESS_SOLVED'; roundIndex: number; prompt: string; drawer: PlayerRole; drawerName: string; solverName: string }
+  | { type: 'GUESS_TIMEOUT'; roundIndex: number; prompt: string; drawer: PlayerRole; drawerName: string }
   | { type: 'GUESS_NEXT_ROUND'; nextRoundIndex: number }
   // Half-and-Half
   | { type: 'HALF_THEME_SET'; theme: string; orientation: SplitOrientation; hostSide: 'first' | 'second' }
-  | { type: 'HALF_SUBMIT'; role: PlayerRole; side: 'first' | 'second'; imageDataUrl: string; strokes: Stroke[] }
+  | { type: 'HALF_SUBMIT'; roundNum: number; role: PlayerRole; side: 'first' | 'second'; imageDataUrl: string }
   | { type: 'HALF_REMATCH'; theme: string; orientation: SplitOrientation; hostSide: 'first' | 'second' }
   | { type: 'PING'; ts: number }
   | { type: 'PONG'; ts: number };

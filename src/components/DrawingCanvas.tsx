@@ -6,6 +6,7 @@ import type { Point, Stroke } from '../types/game';
 
 export interface DrawingCanvasHandle {
   exportDataUrl: () => string;
+  exportNetworkDataUrl: (maxDim?: number, maxChars?: number) => string;
   getStrokes: () => Stroke[];
   clear: (emit?: boolean) => void;
   undo: (emit?: boolean) => void;
@@ -147,6 +148,46 @@ export const DrawingCanvas = React.forwardRef<DrawingCanvasHandle, DrawingCanvas
           // fallback to png
         }
         return canvas.toDataURL('image/png');
+      },
+      exportNetworkDataUrl: (maxDim = 420, maxChars = 15000) => {
+        const source = canvasRef.current;
+        if (!source) return '';
+
+        const renderScaled = (limit: number): HTMLCanvasElement => {
+          const scale = Math.min(1, limit / Math.max(source.width, source.height));
+          const outW = Math.max(1, Math.round(source.width * scale));
+          const outH = Math.max(1, Math.round(source.height * scale));
+          const off = document.createElement('canvas');
+          off.width = outW;
+          off.height = outH;
+          const ctx = off.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(source, 0, 0, outW, outH);
+          }
+          return off;
+        };
+
+        const scaled = renderScaled(maxDim);
+        const qualities = [0.78, 0.65, 0.52, 0.4];
+        for (const q of qualities) {
+          try {
+            const jpg = scaled.toDataURL('image/jpeg', q);
+            if (jpg.length <= maxChars) return jpg;
+          } catch {
+            // try next quality
+          }
+        }
+
+        const smaller = renderScaled(Math.min(maxDim, 300));
+        try {
+          return smaller.toDataURL('image/jpeg', 0.55);
+        } catch {
+          return source.toDataURL('image/png');
+        }
       },
       getStrokes: () => strokesRef.current.map((s) => ({ ...s, points: [...s.points] })),
       clear: (emit = true) => {

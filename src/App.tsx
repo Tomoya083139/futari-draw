@@ -122,7 +122,22 @@ export default function App() {
   const [halfInitialTheme, setHalfInitialTheme] = useState<string>(HALF_THEMES[0].theme);
   const [halfHostSide, setHalfHostSide] = useState<'first' | 'second'>('first');
 
-  const [incomingMessage, setIncomingMessage] = useState<NetMessage | null>(null);
+  // Synchronous event bus (never drops concurrent messages from React batching!)
+  const messageListenersRef = useRef<Set<(msg: NetMessage) => void>>(new Set());
+  const pendingModeMessagesRef = useRef<NetMessage[]>([]);
+
+  const subscribeMessage = useCallback((listener: (msg: NetMessage) => void) => {
+    messageListenersRef.current.add(listener);
+    if (pendingModeMessagesRef.current.length > 0) {
+      const queued = pendingModeMessagesRef.current.splice(0, pendingModeMessagesRef.current.length);
+      for (const m of queued) {
+        listener(m);
+      }
+    }
+    return () => {
+      messageListenersRef.current.delete(listener);
+    };
+  }, []);
 
   // Refs for latest values inside transport callbacks
   const myPresenceRef = useRef<PresenceIdentity>({
@@ -164,9 +179,12 @@ export default function App() {
     transportRef.current?.send(msg);
   }, []);
 
+  const sendReliable = useCallback((msg: NetMessage) => {
+    transportRef.current?.sendReliable(msg);
+  }, []);
+
   const handleIncoming = useCallback(
     (msg: NetMessage) => {
-      // Symmetric peer discovery & deterministic host election!
       if (msg.type === 'PRESENCE') {
         const me = myPresenceRef.current;
         const peer: PresenceIdentity = {
@@ -205,7 +223,6 @@ export default function App() {
         if (isNewPeer) {
           sfx.playJoin();
           showToast(`${peer.name} とつながったよ！`);
-          // Echo our presence immediately so the other phone pairs instantaneously too
           transportRef.current?.send({
             type: 'PRESENCE',
             clientId: me.clientId,
@@ -243,6 +260,7 @@ export default function App() {
       }
 
       if (msg.type === 'START_GAME') {
+        pendingModeMessagesRef.current = [];
         setSettings(msg.settings);
         setMatchSeed(msg.seed);
         if (msg.firstWord) setShiritoriFirstWord(msg.firstWord);
@@ -255,12 +273,23 @@ export default function App() {
       }
 
       if (msg.type === 'RETURN_LOBBY') {
+        pendingModeMessagesRef.current = [];
         setView('lobby');
         sfx.playSoftPop();
         return;
       }
 
-      setIncomingMessage(msg);
+      // Synchronously deliver to mounted game mode listeners (or buffer briefly if mounting)
+      if (messageListenersRef.current.size > 0) {
+        for (const listener of messageListenersRef.current) {
+          listener(msg);
+        }
+      } else {
+        pendingModeMessagesRef.current.push(msg);
+        if (pendingModeMessagesRef.current.length > 10) {
+          pendingModeMessagesRef.current.shift();
+        }
+      }
     },
     [showToast]
   );
@@ -310,6 +339,7 @@ export default function App() {
       };
       myPresenceRef.current = identity;
       peerClientIdRef.current = null;
+      pendingModeMessagesRef.current = [];
 
       setInviteCode('');
       setIsLocal(false);
@@ -326,7 +356,6 @@ export default function App() {
           : { role: 'guest', name: cleanName, avatarColor: AVATAR_COLORS[1], ready: true }
       );
       setView('lobby');
-      // Keep ?host=CODE for creator so Android Chrome tab discard/reload auto-restores Host!
       updateUrlParam(createdRoom ? 'host' : 'room', code);
 
       const transport = ensureTransport();
@@ -341,7 +370,6 @@ export default function App() {
     [ensureTransport]
   );
 
-  // Auto-resume Host room if Android Chrome / iOS Safari reloaded the tab while user was in LINE!
   useEffect(() => {
     const resumeHostCode = initialParams.current.hostCode;
     if (resumeHostCode && resumeHostCode.length >= 4) {
@@ -374,6 +402,7 @@ export default function App() {
     const p2Name = partnerLocalName.trim() || 'プレイヤー2';
 
     peerClientIdRef.current = 'local-guest';
+    pendingModeMessagesRef.current = [];
     setInviteCode('');
     setIsLocal(true);
     setMyRole('host');
@@ -392,6 +421,7 @@ export default function App() {
     transportRef.current?.disconnect();
     transportRef.current = null;
     peerClientIdRef.current = null;
+    pendingModeMessagesRef.current = [];
     setConnStatus('idle');
     setConnDetail('');
     setGuest(null);
@@ -414,11 +444,12 @@ export default function App() {
     sfx.playSoftPop();
     const next = { ...settings, ...patch };
     setSettings(next);
-    send({ type: 'SETTINGS_UPDATE', settings: next });
+    sendReliable({ type: 'SETTINGS_UPDATE', settings: next });
   };
 
   const startMatch = () => {
     sfx.playTurnStart();
+    pendingModeMessagesRef.current = [];
     const seed = Math.floor(Math.random() * 100000);
     const firstWord =
       SHIRITORI_STARTERS[Math.floor(Math.random() * SHIRITORI_STARTERS.length)];
@@ -432,7 +463,7 @@ export default function App() {
     setMatchKey((k) => k + 1);
     setView('playing');
 
-    send({
+    sendReliable({
       type: 'START_GAME',
       settings,
       seed,
@@ -443,8 +474,9 @@ export default function App() {
   };
 
   const handleReturnLobby = () => {
+    pendingModeMessagesRef.current = [];
     setView('lobby');
-    send({ type: 'RETURN_LOBBY' });
+    sendReliable({ type: 'RETURN_LOBBY' });
   };
 
   const shareUrl =
@@ -902,8 +934,8 @@ export default function App() {
                 guest={guest}
                 settings={settings}
                 firstWord={shiritoriFirstWord}
-                incomingMessage={incomingMessage}
-                send={send}
+                subscribeMessage={subscribeMessage}
+                sendReliable={sendReliable}
                 onReturnLobby={handleReturnLobby}
                 onPlayAgain={startMatch}
               />
@@ -918,8 +950,9 @@ export default function App() {
                 guest={guest}
                 settings={settings}
                 seed={matchSeed}
-                incomingMessage={incomingMessage}
+                subscribeMessage={subscribeMessage}
                 send={send}
+                sendReliable={sendReliable}
                 onReturnLobby={handleReturnLobby}
                 onPlayAgain={startMatch}
               />
@@ -935,8 +968,8 @@ export default function App() {
                 settings={settings}
                 initialTheme={halfInitialTheme}
                 initialHostSide={halfHostSide}
-                incomingMessage={incomingMessage}
-                send={send}
+                subscribeMessage={subscribeMessage}
+                sendReliable={sendReliable}
                 onReturnLobby={handleReturnLobby}
               />
             )}

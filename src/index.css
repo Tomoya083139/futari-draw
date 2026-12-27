@@ -674,15 +674,13 @@ button {
 
 .half-pane.my-pane { background: #ffffff; }
 
-.half-pane > .stack-sm,
-.seam-peek-canvas > .stack-sm {
+.half-pane > .stack-sm {
   height: 100%;
   width: 100%;
   gap: 0;
 }
 
-.half-pane .canvas-stage,
-.seam-peek-canvas .canvas-stage {
+.half-pane .canvas-stage {
   border: none;
   border-radius: 0;
   box-shadow: none;
@@ -699,14 +697,6 @@ button {
     #ffe8ad 14px,
     #ffe8ad 28px
   );
-}
-
-.seam-peek-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
 }
 
 .secret-curtain-mask {
@@ -726,26 +716,6 @@ button {
   padding: 8px;
   text-align: center;
   pointer-events: none;
-}
-
-.secret-curtain-mask.edge-right {
-  right: 22px;
-  border-right: 2px dashed var(--pink);
-}
-
-.secret-curtain-mask.edge-left {
-  left: 22px;
-  border-left: 2px dashed var(--pink);
-}
-
-.secret-curtain-mask.edge-bottom {
-  bottom: 22px;
-  border-bottom: 2px dashed var(--pink);
-}
-
-.secret-curtain-mask.edge-top {
-  top: 22px;
-  border-top: 2px dashed var(--pink);
 }
 
 .seam-divider-line {
