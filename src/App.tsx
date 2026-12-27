@@ -5,6 +5,7 @@ import {
   LogOut,
   Palette,
   Play,
+  RefreshCw,
   Share2,
   Smartphone,
   Users,
@@ -48,31 +49,37 @@ function getInitialRoomFromUrl(): string {
   }
 }
 
-function getSavedName(): string {
+function getSavedName(fallback: string): string {
   try {
-    return localStorage.getItem('futari-draw-name') || '';
+    return localStorage.getItem('futari-draw-name') || fallback;
   } catch {
-    return '';
+    return fallback;
   }
 }
 
 export default function App() {
   const transportRef = useRef<RoomTransport | null>(null);
+  const initialInviteCode = useRef<string>(getInitialRoomFromUrl());
 
   const [view, setView] = useState<ScreenView>('home');
   const [muted, setMuted] = useState<boolean>(() => sfx.isMuted());
   const [toast, setToast] = useState<string>('');
 
-  // Simple profile (no unnecessary color picker clutter)
-  const [myName, setMyName] = useState<string>(() => getSavedName() || 'プレイヤー1');
+  // Invite mode when user opened a ?room=XXXXXX link
+  const [inviteCode, setInviteCode] = useState<string>(initialInviteCode.current);
+
+  const [myName, setMyName] = useState<string>(() =>
+    getSavedName(initialInviteCode.current ? 'プレイヤー2' : 'プレイヤー1')
+  );
   const [partnerLocalName, setPartnerLocalName] = useState<string>('プレイヤー2');
-  const [joinCodeInput, setJoinCodeInput] = useState<string>(() => getInitialRoomFromUrl());
+  const [joinCodeInput, setJoinCodeInput] = useState<string>(initialInviteCode.current);
 
   // Room & Network State
   const [roomCode, setRoomCode] = useState<string>('');
   const [myRole, setMyRole] = useState<PlayerRole>('host');
   const [isLocal, setIsLocal] = useState<boolean>(false);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>('idle');
+  const [connDetail, setConnDetail] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
 
   const [host, setHost] = useState<PlayerInfo>({
@@ -131,9 +138,12 @@ export default function App() {
             avatarColor: AVATAR_COLORS[1],
             ready: true,
           };
+          const wasEmpty = !guestRef.current;
           setGuest(joinedGuest);
-          sfx.playJoin();
-          showToast(`${joinedGuest.name} がきたよ！`);
+          if (wasEmpty) {
+            sfx.playJoin();
+            showToast(`${joinedGuest.name} がきたよ！`);
+          }
           transportRef.current?.send({
             type: 'ROOM_SYNC',
             host: hostRef.current,
@@ -145,10 +155,14 @@ export default function App() {
       }
 
       if (msg.type === 'ROOM_SYNC') {
+        const wasWaiting = !hostRef.current.ready;
         setHost(msg.host);
         if (msg.guest) setGuest(msg.guest);
         setSettings(msg.settings);
-        sfx.playJoin();
+        if (wasWaiting) {
+          sfx.playJoin();
+          showToast('へやにつながったよ！');
+        }
         return;
       }
 
@@ -184,8 +198,9 @@ export default function App() {
   const ensureTransport = useCallback(() => {
     if (!transportRef.current) {
       transportRef.current = new RoomTransport({
-        onStatus: (status) => {
+        onStatus: (status, _kind, detail) => {
           setConnStatus(status);
+          setConnDetail(detail || '');
         },
         onMessage: handleIncoming,
       });
@@ -222,6 +237,7 @@ export default function App() {
       ready: true,
     };
 
+    setInviteCode('');
     setIsLocal(false);
     setMyRole('host');
     setRoomCode(code);
@@ -239,10 +255,11 @@ export default function App() {
     });
   };
 
-  const handleJoinRoom = (forceRelay = false) => {
+  const handleJoinRoom = (explicitCode?: string) => {
     sfx.unlock();
     sfx.playClick();
-    const code = joinCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const raw = explicitCode ?? joinCodeInput;
+    const code = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (code.length < 4) {
       sfx.playWrong();
       showToast('あいことばを入れてね');
@@ -271,16 +288,12 @@ export default function App() {
     updateUrlRoomParam(code);
 
     const transport = ensureTransport();
-    transport.joinRoom(
-      code,
-      {
-        type: 'HELLO',
-        name: cleanName,
-        role: 'guest',
-        avatarColor: AVATAR_COLORS[1],
-      },
-      forceRelay
-    );
+    transport.joinRoom(code, {
+      type: 'HELLO',
+      name: cleanName,
+      role: 'guest',
+      avatarColor: AVATAR_COLORS[1],
+    });
   };
 
   const handleStartLocal = () => {
@@ -289,6 +302,7 @@ export default function App() {
     const p1Name = myName.trim() || 'プレイヤー1';
     const p2Name = partnerLocalName.trim() || 'プレイヤー2';
 
+    setInviteCode('');
     setIsLocal(true);
     setMyRole('host');
     setRoomCode('LOCAL');
@@ -306,11 +320,20 @@ export default function App() {
     transportRef.current?.disconnect();
     transportRef.current = null;
     setConnStatus('idle');
+    setConnDetail('');
     setGuest(null);
     setRoomCode('');
+    setInviteCode('');
+    setJoinCodeInput('');
     setIsLocal(false);
     setView('home');
     updateUrlRoomParam('');
+  };
+
+  const handleManualReconnect = () => {
+    sfx.playClick();
+    transportRef.current?.recoverAfterResume();
+    showToast('つなぎ直しているよ...');
   };
 
   const updateSettings = (patch: Partial<RoomSettings>) => {
@@ -404,7 +427,6 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top Bar: Minimal on Home (no duplicate title), compact in Lobby/Game */}
       <header className={`top-bar ${view === 'home' ? 'home-top' : ''}`}>
         {view !== 'home' && (
           <button
@@ -422,7 +444,7 @@ export default function App() {
 
         <div className="top-actions">
           {view !== 'home' && (
-            <div className="status-chip">
+            <div className="status-chip" title={connDetail}>
               <span className={`status-dot ${statusDotClass()}`} />
               <span>{statusLabel()}</span>
             </div>
@@ -465,66 +487,115 @@ export default function App() {
               <p className="hero-subtitle">絵しりとり・お題当て・半分ずつ描く</p>
             </section>
 
-            <section className="paper-card stack-md">
-              <div>
-                <label className="field-label" htmlFor="nickname-input">
-                  なまえ
-                </label>
-                <input
-                  id="nickname-input"
-                  type="text"
-                  className="text-input"
-                  placeholder="なまえを入れてね"
-                  value={myName}
-                  onChange={(e) => setMyName(e.target.value)}
-                  maxLength={10}
-                />
-              </div>
+            {/* Dedicated Invite Entry when opened via ?room=XXXXXX */}
+            {inviteCode ? (
+              <section className="paper-card cream stack-md">
+                <div className="text-center stack-sm">
+                  <span className="badge-pill" style={{ alignSelf: 'center' }}>
+                    へやによばれたよ！
+                  </span>
+                  <div className="room-code-value">{inviteCode}</div>
+                </div>
 
-              <button
-                id="create-room-btn"
-                type="button"
-                className="btn btn-primary btn-full"
-                onClick={handleCreateRoom}
-              >
-                <Users size={19} /> へやをつくる
-              </button>
+                <div>
+                  <label className="field-label" htmlFor="nickname-input">
+                    あなたのなまえ
+                  </label>
+                  <input
+                    id="nickname-input"
+                    type="text"
+                    className="text-input"
+                    placeholder="なまえを入れてね"
+                    value={myName}
+                    onChange={(e) => setMyName(e.target.value)}
+                    maxLength={10}
+                  />
+                </div>
 
-              <div className="or-divider">あいことばで入る</div>
-
-              <div className="row-gap">
-                <input
-                  id="room-code-input"
-                  type="text"
-                  className="text-input code-input"
-                  placeholder="ABC123"
-                  value={joinCodeInput}
-                  onChange={(e) =>
-                    setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
-                  }
-                  maxLength={6}
-                />
                 <button
                   id="join-room-btn"
                   type="button"
-                  className="btn btn-sky"
-                  onClick={() => handleJoinRoom(false)}
+                  className="btn btn-primary btn-full"
+                  onClick={() => handleJoinRoom(inviteCode)}
                 >
-                  はいる
+                  <Users size={19} /> このへやにはいる！
                 </button>
-              </div>
 
-              <div className="or-divider">または</div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-full"
+                  onClick={() => {
+                    sfx.playSoftPop();
+                    setInviteCode('');
+                    setJoinCodeInput('');
+                    updateUrlRoomParam('');
+                  }}
+                >
+                  べつのへやをつくる・さがす
+                </button>
+              </section>
+            ) : (
+              <section className="paper-card stack-md">
+                <div>
+                  <label className="field-label" htmlFor="nickname-input">
+                    なまえ
+                  </label>
+                  <input
+                    id="nickname-input"
+                    type="text"
+                    className="text-input"
+                    placeholder="なまえを入れてね"
+                    value={myName}
+                    onChange={(e) => setMyName(e.target.value)}
+                    maxLength={10}
+                  />
+                </div>
 
-              <button
-                id="local-play-btn"
-                type="button"
-                className="btn btn-yellow btn-full"
-                onClick={handleStartLocal}
-              >
-                <Smartphone size={18} /> 1台で交互にあそぶ
-              </button>
-            </section>
+                <button
+                  id="create-room-btn"
+                  type="button"
+                  className="btn btn-primary btn-full"
+                  onClick={handleCreateRoom}
+                >
+                  <Users size={19} /> へやをつくる
+                </button>
+
+                <div className="or-divider">あいことばで入る</div>
+
+                <div className="row-gap">
+                  <input
+                    id="room-code-input"
+                    type="text"
+                    className="text-input code-input"
+                    placeholder="ABC123"
+                    value={joinCodeInput}
+                    onChange={(e) =>
+                      setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
+                    }
+                    maxLength={6}
+                  />
+                  <button
+                    id="join-room-btn"
+                    type="button"
+                    className="btn btn-sky"
+                    onClick={() => handleJoinRoom()}
+                  >
+                    はいる
+                  </button>
+                </div>
+
+                <div className="or-divider">または</div>
+
+                <button
+                  id="local-play-btn"
+                  type="button"
+                  className="btn btn-yellow btn-full"
+                  onClick={handleStartLocal}
+                >
+                  <Smartphone size={18} /> 1台で交互にあそぶ
+                </button>
+              </section>
+            )}
           </>
         )}
 
@@ -536,17 +607,17 @@ export default function App() {
                 <div className="room-code-top">
                   <div>
                     <div className="field-label" style={{ marginBottom: 0 }}>
-                      あいことば
+                      あいことば {connDetail && connStatus !== 'connected' ? `・${connDetail}` : ''}
                     </div>
                     <div className="room-code-value">{roomCode}</div>
                   </div>
-                  {myRole === 'guest' && connStatus !== 'connected' && (
+                  {connStatus !== 'connected' && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
-                      onClick={() => handleJoinRoom(true)}
+                      onClick={handleManualReconnect}
                     >
-                      つなぎ直す
+                      <RefreshCw size={14} /> つなぎ直す
                     </button>
                   )}
                 </div>
@@ -563,7 +634,6 @@ export default function App() {
               </section>
             )}
 
-            {/* 2 Players Row */}
             <section className="players-grid" aria-label="プレイヤー">
               <div className="player-slot">
                 <div className="player-avatar" style={{ backgroundColor: host.avatarColor }}>
@@ -610,7 +680,6 @@ export default function App() {
               )}
             </section>
 
-            {/* Compact Mode & Rules Card */}
             <section className="paper-card stack-md">
               <div>
                 <div className="field-label">あそびかた</div>

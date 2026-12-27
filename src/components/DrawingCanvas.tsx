@@ -140,6 +140,12 @@ export const DrawingCanvas = React.forwardRef<DrawingCanvasHandle, DrawingCanvas
       exportDataUrl: () => {
         const canvas = canvasRef.current;
         if (!canvas) return '';
+        try {
+          const webp = canvas.toDataURL('image/webp', 0.86);
+          if (webp.startsWith('data:image/webp')) return webp;
+        } catch {
+          // fallback to png
+        }
         return canvas.toDataURL('image/png');
       },
       getStrokes: () => strokesRef.current.map((s) => ({ ...s, points: [...s.points] })),
@@ -227,7 +233,7 @@ export const DrawingCanvas = React.forwardRef<DrawingCanvasHandle, DrawingCanvas
       if (flushTimerRef.current !== null) {
         window.clearInterval(flushTimerRef.current);
       }
-      flushTimerRef.current = window.setInterval(flushPendingPoints, 35);
+      flushTimerRef.current = window.setInterval(flushPendingPoints, 65);
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
