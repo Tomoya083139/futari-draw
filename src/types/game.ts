@@ -75,6 +75,7 @@ export type TransportKind = 'p2p' | 'relay' | 'local';
 export type ConnectionStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
 
 export type NetMessage =
+  | { type: 'PRESENCE'; clientId: string; name: string; avatarColor: string; createdRoom: boolean }
   | { type: 'HELLO'; name: string; role: PlayerRole; avatarColor: string }
   | { type: 'ROOM_SYNC'; host: PlayerInfo; guest: PlayerInfo | null; settings: RoomSettings }
   | { type: 'SETTINGS_UPDATE'; settings: RoomSettings }

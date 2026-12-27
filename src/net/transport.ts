@@ -1,17 +1,17 @@
 import mqtt, { type IClientOptions, type MqttClient } from 'mqtt';
-import type { ConnectionStatus, NetMessage, PlayerRole, TransportKind } from '../types/game';
+import type { ConnectionStatus, NetMessage, TransportKind } from '../types/game';
 
 interface DirectEnvelope {
   t: 'm';
   id: string;
-  from: PlayerRole;
+  sid: string; // Unique per-tab sender clientId (never drops peer even if both joined as guests!)
   payload: NetMessage;
 }
 
 interface ChunkEnvelope {
   t: 'c';
   id: string;
-  from: PlayerRole;
+  sid: string;
   idx: number;
   total: number;
   d: string;
@@ -21,7 +21,7 @@ type WirePacket = DirectEnvelope | ChunkEnvelope;
 
 export interface TransportCallbacks {
   onStatus: (status: ConnectionStatus, kind: TransportKind, detail?: string) => void;
-  onMessage: (msg: NetMessage) => void;
+  onMessage: (msg: NetMessage, senderId: string) => void;
 }
 
 interface BrokerConfig {
@@ -33,8 +33,6 @@ interface BrokerConfig {
 const ROOM_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 10000;
 
-// All 3 brokers connect in parallel so 5G/4G carriers & LINE in-app browser
-// (port 443 shiftr.io) and standard Wi-Fi (HiveMQ / EMQX) ALWAYS intersect!
 const RELAY_BROKERS: BrokerConfig[] = [
   {
     name: 'shiftr-443',
@@ -59,19 +57,23 @@ export function generateRoomCode(): string {
   return code;
 }
 
+export function generateClientId(): string {
+  return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function makeMsgId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 /**
- * High-reliability multi-broker parallel WSS relay transport:
+ * Symmetric multi-broker parallel WSS relay transport:
+ * - Uses unique per-tab `clientId` (eliminates host/guest role-collision deadlocks)
  * - Connects simultaneously to Port-443 Shiftr + HiveMQ + EMQX
- * - Deduplicates messages strictly by msgId
+ * - Broadcasts continuous PRESENCE while in lobby so either player can join/reload/switch apps in any order
  * - Auto-chunks large drawing images (>10KB) and reassembles cleanly
- * - Survives mobile app switching (LINE -> Chrome/Safari) via visibilitychange/online auto-recovery
  */
 export class RoomTransport {
-  private role: PlayerRole = 'host';
+  public readonly clientId: string;
   private roomCode = '';
   private callbacks: TransportCallbacks;
 
@@ -81,20 +83,25 @@ export class RoomTransport {
   private activeKind: TransportKind = 'relay';
   private status: ConnectionStatus = 'idle';
   private destroyed = false;
-  private peerSeen = false;
+  private paired = false;
+  private inLobby = true;
 
-  private handshakeTimer: number | null = null;
+  private presenceMessage: NetMessage | null = null;
+  private presenceTimer: number | null = null;
   private keepaliveTimer: number | null = null;
-  private pendingHello: NetMessage | null = null;
 
   private seenIds = new Set<string>();
-  private chunkBuffers = new Map<string, { total: number; parts: (string | undefined)[]; createdAt: number }>();
+  private chunkBuffers = new Map<
+    string,
+    { total: number; parts: (string | undefined)[]; createdAt: number }
+  >();
 
   private boundVisibilityHandler: (() => void) | null = null;
   private boundOnlineHandler: (() => void) | null = null;
 
-  constructor(callbacks: TransportCallbacks) {
+  constructor(callbacks: TransportCallbacks, clientId?: string) {
     this.callbacks = callbacks;
+    this.clientId = clientId || generateClientId();
   }
 
   public getKind(): TransportKind {
@@ -105,8 +112,21 @@ export class RoomTransport {
     return this.status;
   }
 
+  public setInLobby(inLobby: boolean) {
+    this.inLobby = inLobby;
+  }
+
+  public setPaired(paired: boolean) {
+    this.paired = paired;
+    if (paired) {
+      this.setStatus('connected', this.activeKind, 'つながった');
+    } else {
+      this.updateWaitingStatus();
+    }
+  }
+
   private getTopic(): string {
-    return `futaridraw/v2/${this.roomCode}`;
+    return `futaridraw/v3/${this.roomCode}`;
   }
 
   private setStatus(status: ConnectionStatus, kind: TransportKind, detail?: string) {
@@ -117,14 +137,10 @@ export class RoomTransport {
   }
 
   private updateWaitingStatus() {
-    if (this.destroyed || this.activeKind === 'local' || this.peerSeen) return;
+    if (this.destroyed || this.activeKind === 'local' || this.paired) return;
     const count = this.connectedBrokers.size;
     if (count > 0) {
-      if (this.role === 'host') {
-        this.setStatus('waiting', 'relay', `じゅんびOK（${count}回線）`);
-      } else {
-        this.setStatus('connecting', 'relay', `へやをさがしています...（${count}回線）`);
-      }
+      this.setStatus('waiting', 'relay', `じゅんびOK（${count}回線）`);
     } else {
       this.setStatus('connecting', 'relay', 'サーバーに接続中...');
     }
@@ -133,7 +149,7 @@ export class RoomTransport {
   private markSeen(id: string): boolean {
     if (this.seenIds.has(id)) return false;
     this.seenIds.add(id);
-    if (this.seenIds.size > 1000) {
+    if (this.seenIds.size > 1200) {
       const first = this.seenIds.values().next().value;
       if (first) this.seenIds.delete(first);
     }
@@ -141,8 +157,8 @@ export class RoomTransport {
   }
 
   private handleIncomingPacket(packet: WirePacket) {
-    if (this.destroyed || !packet || !packet.id) return;
-    if (packet.from === this.role) return; // ignore own echo
+    if (this.destroyed || !packet || !packet.id || !packet.sid) return;
+    if (packet.sid === this.clientId) return; // Ignore ONLY our own exact tab echo!
 
     if (packet.t === 'c') {
       if (this.seenIds.has(packet.id)) return;
@@ -154,8 +170,7 @@ export class RoomTransport {
       if (packet.idx >= 0 && packet.idx < buf.total) {
         buf.parts[packet.idx] = packet.d;
       }
-      // Clean stale partial chunks older than 30s
-      if (this.chunkBuffers.size > 20) {
+      if (this.chunkBuffers.size > 24) {
         const now = Date.now();
         for (const [k, v] of this.chunkBuffers.entries()) {
           if (now - v.createdAt > 30000) this.chunkBuffers.delete(k);
@@ -166,7 +181,7 @@ export class RoomTransport {
         this.chunkBuffers.delete(packet.id);
         try {
           const payload = JSON.parse(fullJson) as NetMessage;
-          this.dispatchPayload(packet.id, payload);
+          this.dispatchPayload(packet.id, packet.sid, payload);
         } catch {
           // ignore malformed reassembled json
         }
@@ -175,17 +190,16 @@ export class RoomTransport {
     }
 
     if (packet.t === 'm' && packet.payload) {
-      this.dispatchPayload(packet.id, packet.payload);
+      this.dispatchPayload(packet.id, packet.sid, packet.payload);
     }
   }
 
-  private dispatchPayload(id: string, payload: NetMessage) {
+  private dispatchPayload(id: string, senderId: string, payload: NetMessage) {
     if (!this.markSeen(id)) return;
 
     if (payload.type === 'PING') {
-      // Host beacons PING while waiting -> Guest immediately responds with HELLO!
-      if (this.role === 'guest' && !this.peerSeen && this.pendingHello) {
-        this.send(this.pendingHello);
+      if (this.inLobby && this.presenceMessage) {
+        this.send(this.presenceMessage);
       } else {
         this.send({ type: 'PONG', ts: payload.ts });
       }
@@ -196,27 +210,17 @@ export class RoomTransport {
       return;
     }
 
-    if (!this.peerSeen) {
-      this.peerSeen = true;
-      this.stopHandshakeLoop();
-      this.setStatus('connected', 'relay', 'つながった');
-    }
-
-    this.callbacks.onMessage(payload);
+    this.callbacks.onMessage(payload, senderId);
   }
 
   private stopTimers() {
-    this.stopHandshakeLoop();
+    if (this.presenceTimer !== null) {
+      window.clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
+    }
     if (this.keepaliveTimer !== null) {
       window.clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
-    }
-  }
-
-  private stopHandshakeLoop() {
-    if (this.handshakeTimer !== null) {
-      window.clearInterval(this.handshakeTimer);
-      this.handshakeTimer = null;
     }
   }
 
@@ -251,11 +255,10 @@ export class RoomTransport {
   public recoverAfterResume() {
     if (this.destroyed || this.activeKind === 'local' || !this.roomCode) return;
 
-    const anyAlive = this.clients.some((c) => c.connected);
-    if (!anyAlive) {
+    const aliveCount = this.clients.filter((c) => c.connected).length;
+    if (aliveCount === 0) {
       this.connectAllBrokers();
     } else {
-      // Re-subscribe cleanly & nudge peer
       const topic = this.getTopic();
       for (const client of this.clients) {
         if (client.connected) {
@@ -264,75 +267,59 @@ export class RoomTransport {
       }
     }
 
-    if (!this.peerSeen) {
-      if (this.role === 'guest' && this.pendingHello) {
-        this.send(this.pendingHello);
-      } else if (this.role === 'host') {
-        this.send({ type: 'PING', ts: Date.now() });
-      }
+    if (this.presenceMessage) {
+      this.send(this.presenceMessage);
     }
   }
 
   public startLocal() {
     this.disconnect();
     this.destroyed = false;
-    this.role = 'host';
     this.roomCode = 'LOCAL';
-    this.peerSeen = true;
+    this.paired = true;
     this.setStatus('connected', 'local', '1台モード');
   }
 
-  public hostRoom(roomCode: string, helloMessage: NetMessage) {
+  /** Connect symmetrically to a room code (works identically whether creating or joining!) */
+  public connectRoom(roomCode: string, presence: NetMessage) {
     this.disconnect();
     this.destroyed = false;
-    this.role = 'host';
     this.roomCode = roomCode.toUpperCase();
-    this.pendingHello = helloMessage;
-    this.peerSeen = false;
+    this.presenceMessage = presence;
+    this.paired = false;
+    this.inLobby = true;
     this.setStatus('connecting', 'relay', 'サーバーに接続中...');
 
     this.attachLifecycleListeners();
     this.connectAllBrokers();
-    this.startHandshakeAndKeepalive();
+    this.startPresenceAndKeepalive();
   }
 
-  public joinRoom(roomCode: string, helloMessage: NetMessage) {
-    this.disconnect();
-    this.destroyed = false;
-    this.role = 'guest';
-    this.roomCode = roomCode.toUpperCase();
-    this.pendingHello = helloMessage;
-    this.peerSeen = false;
-    this.setStatus('connecting', 'relay', 'へやに接続中...');
-
-    this.attachLifecycleListeners();
-    this.connectAllBrokers();
-    this.startHandshakeAndKeepalive();
+  public updatePresence(presence: NetMessage) {
+    this.presenceMessage = presence;
+    if (!this.destroyed && this.activeKind !== 'local') {
+      this.send(presence);
+    }
   }
 
-  private startHandshakeAndKeepalive() {
+  private startPresenceAndKeepalive() {
     this.stopTimers();
 
-    // Repeat handshake every 1.8s until peer connects!
-    this.handshakeTimer = window.setInterval(() => {
-      if (this.destroyed || this.peerSeen) {
-        this.stopHandshakeLoop();
-        return;
-      }
-      if (this.role === 'guest' && this.pendingHello) {
-        this.send(this.pendingHello);
-      } else if (this.role === 'host') {
-        // Host beacons PING so any Guest that joined while Host was in LINE immediately replies HELLO
-        this.send({ type: 'PING', ts: Date.now() });
+    // Broadcast PRESENCE every 1.8s until paired, and every 5s while in lobby to recover from any reload/blink
+    let tick = 0;
+    this.presenceTimer = window.setInterval(() => {
+      if (this.destroyed || !this.inLobby || !this.presenceMessage) return;
+      tick++;
+      if (!this.paired || tick % 3 === 0) {
+        this.send(this.presenceMessage);
       }
     }, 1800);
 
-    // Periodic keepalive so mobile NAT / WebSocket proxies don't idle-close the socket
     this.keepaliveTimer = window.setInterval(() => {
       if (this.destroyed) return;
       if (this.connectedBrokers.size === 0) {
         this.connectAllBrokers();
-      } else {
+      } else if (!this.inLobby) {
         this.send({ type: 'PING', ts: Date.now() });
       }
     }, 10000);
@@ -361,7 +348,7 @@ export class RoomTransport {
       try {
         const client = mqtt.connect(broker.url, {
           ...broker.options,
-          clientId: `fd2_${this.role}_${Math.random().toString(36).slice(2, 10)}`,
+          clientId: `fd3_${this.clientId.slice(-8)}_${Math.random().toString(36).slice(2, 6)}`,
           clean: true,
           keepalive: 25,
           connectTimeout: 6000,
@@ -382,13 +369,9 @@ export class RoomTransport {
             if (err || this.destroyed) return;
             this.updateWaitingStatus();
 
-            // Immediately fire handshake on this newly-connected broker!
-            if (!this.peerSeen) {
-              if (this.role === 'guest' && this.pendingHello) {
-                this.publishToClient(client, this.pendingHello);
-              } else if (this.role === 'host') {
-                this.publishToClient(client, { type: 'PING', ts: Date.now() });
-              }
+            // Immediately announce presence on this broker!
+            if (this.presenceMessage) {
+              this.publishToClient(client, this.presenceMessage);
             }
           });
         });
@@ -430,7 +413,7 @@ export class RoomTransport {
     const payloadStr = JSON.stringify(payload);
 
     if (payloadStr.length <= CHUNK_SIZE) {
-      const env: DirectEnvelope = { t: 'm', id, from: this.role, payload };
+      const env: DirectEnvelope = { t: 'm', id, sid: this.clientId, payload };
       return [JSON.stringify(env)];
     }
 
@@ -440,7 +423,7 @@ export class RoomTransport {
       const env: ChunkEnvelope = {
         t: 'c',
         id,
-        from: this.role,
+        sid: this.clientId,
         idx,
         total,
         d: payloadStr.slice(idx * CHUNK_SIZE, (idx + 1) * CHUNK_SIZE),
@@ -482,7 +465,7 @@ export class RoomTransport {
 
   public disconnect() {
     this.destroyed = true;
-    this.peerSeen = false;
+    this.paired = false;
     this.stopTimers();
     this.detachLifecycleListeners();
     this.teardownClients();

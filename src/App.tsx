@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { RoomTransport, generateRoomCode } from './net/transport';
+import { RoomTransport, generateClientId, generateRoomCode } from './net/transport';
 import { AVATAR_COLORS, HALF_THEMES, SHIRITORI_STARTERS } from './data/prompts';
 import { sfx } from './audio/sfx';
 import { ShiritoriMode } from './modes/ShiritoriMode';
@@ -39,13 +39,24 @@ const DEFAULT_SETTINGS: RoomSettings = {
   halfOrientation: 'vertical',
 };
 
-function getInitialRoomFromUrl(): string {
+/** Normalize full-width Japanese keyboard alphanumerics & uppercase room code */
+function normalizeRoomCode(raw: string): string {
+  return raw
+    .replace(/[Ａ-Ｚａ-ｚ０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+}
+
+function getUrlParams(): { inviteCode: string; hostCode: string } {
   try {
     const params = new URLSearchParams(window.location.search);
-    const code = params.get('room');
-    return code ? code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) : '';
+    return {
+      inviteCode: normalizeRoomCode(params.get('room') || ''),
+      hostCode: normalizeRoomCode(params.get('host') || ''),
+    };
   } catch {
-    return '';
+    return { inviteCode: '', hostCode: '' };
   }
 }
 
@@ -57,22 +68,35 @@ function getSavedName(fallback: string): string {
   }
 }
 
+interface PresenceIdentity {
+  clientId: string;
+  name: string;
+  avatarColor: string;
+  createdRoom: boolean;
+}
+
+/** Deterministic host election: identical outcome on both devices with zero race conditions */
+function electHostClientId(a: PresenceIdentity, b: PresenceIdentity): string {
+  if (a.createdRoom && !b.createdRoom) return a.clientId;
+  if (!a.createdRoom && b.createdRoom) return b.clientId;
+  return a.clientId < b.clientId ? a.clientId : b.clientId;
+}
+
 export default function App() {
   const transportRef = useRef<RoomTransport | null>(null);
-  const initialInviteCode = useRef<string>(getInitialRoomFromUrl());
+  const myClientIdRef = useRef<string>(generateClientId());
+  const initialParams = useRef(getUrlParams());
 
   const [view, setView] = useState<ScreenView>('home');
   const [muted, setMuted] = useState<boolean>(() => sfx.isMuted());
   const [toast, setToast] = useState<string>('');
 
-  // Invite mode when user opened a ?room=XXXXXX link
-  const [inviteCode, setInviteCode] = useState<string>(initialInviteCode.current);
-
+  const [inviteCode, setInviteCode] = useState<string>(initialParams.current.inviteCode);
   const [myName, setMyName] = useState<string>(() =>
-    getSavedName(initialInviteCode.current ? 'プレイヤー2' : 'プレイヤー1')
+    getSavedName(initialParams.current.inviteCode ? 'プレイヤー2' : 'プレイヤー1')
   );
   const [partnerLocalName, setPartnerLocalName] = useState<string>('プレイヤー2');
-  const [joinCodeInput, setJoinCodeInput] = useState<string>(initialInviteCode.current);
+  const [joinCodeInput, setJoinCodeInput] = useState<string>(initialParams.current.inviteCode);
 
   // Room & Network State
   const [roomCode, setRoomCode] = useState<string>('');
@@ -100,6 +124,14 @@ export default function App() {
 
   const [incomingMessage, setIncomingMessage] = useState<NetMessage | null>(null);
 
+  // Refs for latest values inside transport callbacks
+  const myPresenceRef = useRef<PresenceIdentity>({
+    clientId: myClientIdRef.current,
+    name: 'プレイヤー1',
+    avatarColor: AVATAR_COLORS[0],
+    createdRoom: true,
+  });
+  const peerClientIdRef = useRef<string | null>(null);
   const hostRef = useRef(host);
   const guestRef = useRef(guest);
   const settingsRef = useRef(settings);
@@ -124,30 +156,70 @@ export default function App() {
     }
   }, [myName]);
 
+  useEffect(() => {
+    transportRef.current?.setInLobby(view === 'lobby');
+  }, [view]);
+
   const send = useCallback((msg: NetMessage) => {
     transportRef.current?.send(msg);
   }, []);
 
   const handleIncoming = useCallback(
     (msg: NetMessage) => {
-      if (msg.type === 'HELLO') {
-        if (myRoleRef.current === 'host') {
-          const joinedGuest: PlayerInfo = {
-            role: 'guest',
-            name: msg.name || 'プレイヤー2',
-            avatarColor: AVATAR_COLORS[1],
-            ready: true,
-          };
-          const wasEmpty = !guestRef.current;
-          setGuest(joinedGuest);
-          if (wasEmpty) {
-            sfx.playJoin();
-            showToast(`${joinedGuest.name} がきたよ！`);
-          }
+      // Symmetric peer discovery & deterministic host election!
+      if (msg.type === 'PRESENCE') {
+        const me = myPresenceRef.current;
+        const peer: PresenceIdentity = {
+          clientId: msg.clientId,
+          name: msg.name || 'あいて',
+          avatarColor: msg.avatarColor || AVATAR_COLORS[1],
+          createdRoom: msg.createdRoom,
+        };
+
+        const electedHostId = electHostClientId(me, peer);
+        const amHost = electedHostId === me.clientId;
+        const newRole: PlayerRole = amHost ? 'host' : 'guest';
+        const isNewPeer = peerClientIdRef.current !== peer.clientId;
+
+        peerClientIdRef.current = peer.clientId;
+        setMyRole(newRole);
+        myRoleRef.current = newRole;
+
+        const hostPlayer: PlayerInfo = {
+          role: 'host',
+          name: amHost ? me.name : peer.name,
+          avatarColor: AVATAR_COLORS[0],
+          ready: true,
+        };
+        const guestPlayer: PlayerInfo = {
+          role: 'guest',
+          name: amHost ? peer.name : me.name,
+          avatarColor: AVATAR_COLORS[1],
+          ready: true,
+        };
+
+        setHost(hostPlayer);
+        setGuest(guestPlayer);
+        transportRef.current?.setPaired(true);
+
+        if (isNewPeer) {
+          sfx.playJoin();
+          showToast(`${peer.name} とつながったよ！`);
+          // Echo our presence immediately so the other phone pairs instantaneously too
+          transportRef.current?.send({
+            type: 'PRESENCE',
+            clientId: me.clientId,
+            name: me.name,
+            avatarColor: me.avatarColor,
+            createdRoom: me.createdRoom,
+          });
+        }
+
+        if (amHost) {
           transportRef.current?.send({
             type: 'ROOM_SYNC',
-            host: hostRef.current,
-            guest: joinedGuest,
+            host: hostPlayer,
+            guest: guestPlayer,
             settings: settingsRef.current,
           });
         }
@@ -155,13 +227,11 @@ export default function App() {
       }
 
       if (msg.type === 'ROOM_SYNC') {
-        const wasWaiting = !hostRef.current.ready;
-        setHost(msg.host);
-        if (msg.guest) setGuest(msg.guest);
-        setSettings(msg.settings);
-        if (wasWaiting) {
-          sfx.playJoin();
-          showToast('へやにつながったよ！');
+        if (myRoleRef.current === 'guest') {
+          setHost(msg.host);
+          if (msg.guest) setGuest(msg.guest);
+          setSettings(msg.settings);
+          transportRef.current?.setPaired(true);
         }
         return;
       }
@@ -197,13 +267,16 @@ export default function App() {
 
   const ensureTransport = useCallback(() => {
     if (!transportRef.current) {
-      transportRef.current = new RoomTransport({
-        onStatus: (status, _kind, detail) => {
-          setConnStatus(status);
-          setConnDetail(detail || '');
+      transportRef.current = new RoomTransport(
+        {
+          onStatus: (status, _kind, detail) => {
+            setConnStatus(status);
+            setConnDetail(detail || '');
+          },
+          onMessage: (msg) => handleIncoming(msg),
         },
-        onMessage: handleIncoming,
-      });
+        myClientIdRef.current
+      );
     }
     return transportRef.current;
   }, [handleIncoming]);
@@ -214,86 +287,84 @@ export default function App() {
     };
   }, []);
 
-  const updateUrlRoomParam = (code: string) => {
+  const updateUrlParam = (param: 'host' | 'room' | null, code?: string) => {
     try {
       const url = new URL(window.location.href);
-      if (code) url.searchParams.set('room', code);
-      else url.searchParams.delete('room');
+      url.searchParams.delete('room');
+      url.searchParams.delete('host');
+      if (param && code) url.searchParams.set(param, code);
       window.history.replaceState({}, '', url.toString());
     } catch {
       // ignore
     }
   };
 
+  const openOnlineRoom = useCallback(
+    (code: string, createdRoom: boolean, playerName: string) => {
+      const cleanName = playerName.trim() || (createdRoom ? 'プレイヤー1' : 'プレイヤー2');
+      const identity: PresenceIdentity = {
+        clientId: myClientIdRef.current,
+        name: cleanName,
+        avatarColor: createdRoom ? AVATAR_COLORS[0] : AVATAR_COLORS[1],
+        createdRoom,
+      };
+      myPresenceRef.current = identity;
+      peerClientIdRef.current = null;
+
+      setInviteCode('');
+      setIsLocal(false);
+      setRoomCode(code);
+      setMyRole(createdRoom ? 'host' : 'guest');
+      setHost(
+        createdRoom
+          ? { role: 'host', name: cleanName, avatarColor: AVATAR_COLORS[0], ready: true }
+          : { role: 'host', name: 'あいてを探しています...', avatarColor: AVATAR_COLORS[0], ready: false }
+      );
+      setGuest(
+        createdRoom
+          ? null
+          : { role: 'guest', name: cleanName, avatarColor: AVATAR_COLORS[1], ready: true }
+      );
+      setView('lobby');
+      // Keep ?host=CODE for creator so Android Chrome tab discard/reload auto-restores Host!
+      updateUrlParam(createdRoom ? 'host' : 'room', code);
+
+      const transport = ensureTransport();
+      transport.connectRoom(code, {
+        type: 'PRESENCE',
+        clientId: identity.clientId,
+        name: identity.name,
+        avatarColor: identity.avatarColor,
+        createdRoom: identity.createdRoom,
+      });
+    },
+    [ensureTransport]
+  );
+
+  // Auto-resume Host room if Android Chrome / iOS Safari reloaded the tab while user was in LINE!
+  useEffect(() => {
+    const resumeHostCode = initialParams.current.hostCode;
+    if (resumeHostCode && resumeHostCode.length >= 4) {
+      openOnlineRoom(resumeHostCode, true, getSavedName('プレイヤー1'));
+    }
+  }, [openOnlineRoom]);
+
   const handleCreateRoom = () => {
     sfx.unlock();
     sfx.playClick();
-    const cleanName = myName.trim() || 'プレイヤー1';
-    const code = generateRoomCode();
-    const hostInfo: PlayerInfo = {
-      role: 'host',
-      name: cleanName,
-      avatarColor: AVATAR_COLORS[0],
-      ready: true,
-    };
-
-    setInviteCode('');
-    setIsLocal(false);
-    setMyRole('host');
-    setRoomCode(code);
-    setHost(hostInfo);
-    setGuest(null);
-    setView('lobby');
-    updateUrlRoomParam(code);
-
-    const transport = ensureTransport();
-    transport.hostRoom(code, {
-      type: 'HELLO',
-      name: cleanName,
-      role: 'host',
-      avatarColor: AVATAR_COLORS[0],
-    });
+    openOnlineRoom(generateRoomCode(), true, myName);
   };
 
   const handleJoinRoom = (explicitCode?: string) => {
     sfx.unlock();
     sfx.playClick();
-    const raw = explicitCode ?? joinCodeInput;
-    const code = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const code = normalizeRoomCode(explicitCode ?? joinCodeInput);
     if (code.length < 4) {
       sfx.playWrong();
       showToast('あいことばを入れてね');
       return;
     }
-
-    const cleanName = myName.trim() || 'プレイヤー2';
-    const guestInfo: PlayerInfo = {
-      role: 'guest',
-      name: cleanName,
-      avatarColor: AVATAR_COLORS[1],
-      ready: true,
-    };
-
-    setIsLocal(false);
-    setMyRole('guest');
-    setRoomCode(code);
-    setGuest(guestInfo);
-    setHost({
-      role: 'host',
-      name: 'つなぎ中...',
-      avatarColor: AVATAR_COLORS[0],
-      ready: false,
-    });
-    setView('lobby');
-    updateUrlRoomParam(code);
-
-    const transport = ensureTransport();
-    transport.joinRoom(code, {
-      type: 'HELLO',
-      name: cleanName,
-      role: 'guest',
-      avatarColor: AVATAR_COLORS[1],
-    });
+    openOnlineRoom(code, false, myName);
   };
 
   const handleStartLocal = () => {
@@ -302,6 +373,7 @@ export default function App() {
     const p1Name = myName.trim() || 'プレイヤー1';
     const p2Name = partnerLocalName.trim() || 'プレイヤー2';
 
+    peerClientIdRef.current = 'local-guest';
     setInviteCode('');
     setIsLocal(true);
     setMyRole('host');
@@ -309,7 +381,7 @@ export default function App() {
     setHost({ role: 'host', name: p1Name, avatarColor: AVATAR_COLORS[0], ready: true });
     setGuest({ role: 'guest', name: p2Name, avatarColor: AVATAR_COLORS[1], ready: true });
     setView('lobby');
-    updateUrlRoomParam('');
+    updateUrlParam(null);
 
     const transport = ensureTransport();
     transport.startLocal();
@@ -319,6 +391,7 @@ export default function App() {
     sfx.playSoftPop();
     transportRef.current?.disconnect();
     transportRef.current = null;
+    peerClientIdRef.current = null;
     setConnStatus('idle');
     setConnDetail('');
     setGuest(null);
@@ -327,7 +400,7 @@ export default function App() {
     setJoinCodeInput('');
     setIsLocal(false);
     setView('home');
-    updateUrlRoomParam('');
+    updateUrlParam(null);
   };
 
   const handleManualReconnect = () => {
@@ -410,6 +483,8 @@ export default function App() {
     handleCopyUrl();
   };
 
+  const isPaired = isLocal || connStatus === 'connected';
+
   const statusLabel = () => {
     if (isLocal) return '1台モード';
     if (connStatus === 'connected') return 'つながった';
@@ -487,7 +562,6 @@ export default function App() {
               <p className="hero-subtitle">絵しりとり・お題当て・半分ずつ描く</p>
             </section>
 
-            {/* Dedicated Invite Entry when opened via ?room=XXXXXX */}
             {inviteCode ? (
               <section className="paper-card cream stack-md">
                 <div className="text-center stack-sm">
@@ -528,7 +602,7 @@ export default function App() {
                     sfx.playSoftPop();
                     setInviteCode('');
                     setJoinCodeInput('');
-                    updateUrlRoomParam('');
+                    updateUrlParam(null);
                   }}
                 >
                   べつのへやをつくる・さがす
@@ -569,10 +643,8 @@ export default function App() {
                     className="text-input code-input"
                     placeholder="ABC123"
                     value={joinCodeInput}
-                    onChange={(e) =>
-                      setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
-                    }
-                    maxLength={6}
+                    onChange={(e) => setJoinCodeInput(e.target.value)}
+                    maxLength={12}
                   />
                   <button
                     id="join-room-btn"
@@ -607,11 +679,11 @@ export default function App() {
                 <div className="room-code-top">
                   <div>
                     <div className="field-label" style={{ marginBottom: 0 }}>
-                      あいことば {connDetail && connStatus !== 'connected' ? `・${connDetail}` : ''}
+                      あいことば {connDetail && !isPaired ? `・${connDetail}` : ''}
                     </div>
                     <div className="room-code-value">{roomCode}</div>
                   </div>
-                  {connStatus !== 'connected' && (
+                  {!isPaired && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -631,6 +703,12 @@ export default function App() {
                     <Share2 size={15} /> おくる
                   </button>
                 </div>
+
+                {!isPaired && (
+                  <div className="text-muted" style={{ fontSize: '0.75rem' }}>
+                    2人とも同じあいことば「{roomCode}」を開くと自動でつながるよ
+                  </div>
+                )}
               </section>
             )}
 
@@ -797,15 +875,15 @@ export default function App() {
                   id="start-game-btn"
                   type="button"
                   className="btn btn-primary btn-full"
-                  disabled={!isLocal && !guest}
+                  disabled={!isPaired || !guest}
                   onClick={startMatch}
                 >
                   <Play size={19} />
-                  {!isLocal && !guest ? 'あいてを待っています...' : 'スタート！'}
+                  {!isPaired || !guest ? 'あいてを待っています...' : 'スタート！'}
                 </button>
               ) : (
                 <div className="paper-card cream compact text-center hand-font">
-                  はじまるのを待っています...
+                  {isPaired ? 'はじまるのを待っています...' : 'へやにつないでいます...'}
                 </div>
               )}
             </section>
